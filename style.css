@@ -1,0 +1,99 @@
+:root {
+  --bg: #fbf6ef;
+  --card: #ffffff;
+  --text: #2d2118;
+  --muted: #7a6a5c;
+  --accent: #c8742f;
+  --accent-dark: #a85d20;
+  --line: #eadfd2;
+  --danger: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1511;
+    --card: #271e18;
+    --text: #f3e9de;
+    --muted: #b6a493;
+    --accent: #e08a40;
+    --accent-dark: #f0a463;
+    --line: #3a2e25;
+    --danger: #ff8a80;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-size: 17px;
+  line-height: 1.45;
+  -webkit-text-size-adjust: 100%;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.bar {
+  position: sticky; top: 0; z-index: 10;
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  padding: calc(env(safe-area-inset-top) + 8px) 12px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.bar h1 { font-size: 18px; margin: 0; text-align: center; }
+.bar-btn {
+  background: none; border: 0; color: var(--accent); font-size: 17px;
+  padding: 8px 4px; cursor: pointer;
+}
+#back { justify-self: start; }
+#action { justify-self: end; font-weight: 600; }
+
+main { max-width: 720px; margin: 0 auto; padding: 16px; }
+
+input, textarea, select {
+  width: 100%; font: inherit; font-size: 16px; /* 16px verhindert Zoomen auf dem iPhone */
+  color: var(--text); background: var(--card);
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+}
+textarea { min-height: 120px; resize: vertical; }
+label { display: block; font-size: 14px; color: var(--muted); margin: 14px 0 4px; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+
+.btn {
+  display: block; width: 100%; text-align: center;
+  background: var(--accent); color: #fff; border: 0; border-radius: 14px;
+  padding: 14px; font-size: 17px; font-weight: 600; margin-top: 12px; cursor: pointer;
+}
+.btn:active { background: var(--accent-dark); }
+.btn[disabled] { opacity: .45; }
+.btn.secondary { background: var(--card); color: var(--accent); border: 1px solid var(--line); }
+.btn.danger { background: var(--card); color: var(--danger); border: 1px solid var(--line); }
+
+.cards { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 10px; }
+.cards a {
+  display: block; text-decoration: none; color: inherit;
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
+}
+.cards .t { font-weight: 600; }
+.cards .m { color: var(--muted); font-size: 14px; margin-top: 2px; }
+
+.empty { text-align: center; color: var(--muted); margin: 48px 0 24px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px; }
+.chip { background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: 14px; }
+
+h2 { margin: 4px 0 8px; font-size: 26px; line-height: 1.2; }
+h3 { margin: 24px 0 8px; font-size: 18px; }
+.ing, .steps { margin: 0; padding-left: 22px; }
+.ing { list-style: none; padding-left: 0; }
+.ing li { padding: 7px 0; border-bottom: 1px solid var(--line); }
+.steps li { margin-bottom: 10px; }
+.notes { white-space: pre-wrap; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+
+.preview { width: 100%; max-height: 320px; object-fit: contain; border-radius: 12px; margin-top: 12px; background: var(--card); }
+progress { width: 100%; height: 10px; margin-top: 12px; }
+.status { color: var(--muted); font-size: 14px; margin-top: 8px; min-height: 20px; }
+.hint { color: var(--muted); font-size: 14px; }
+.err { color: var(--danger); }
+details { margin-top: 16px; }
+details pre { white-space: pre-wrap; font-size: 13px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+.link { display: block; text-align: center; color: var(--accent); margin-top: 24px; text-decoration: none; }
+input[type=file] { display: none; }
