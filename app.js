@@ -239,32 +239,152 @@ function parseRecipe(text) {
   return rec;
 }
 
+/* ================= KI-Erkennung mit Gemini (online) ================= */
+const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
+const GEMINI_PROMPT =
+  'Du liest ein deutsches Backrezept (handgeschrieben oder gedruckt) von einem oder mehreren Fotos. ' +
+  'Bei mehreren Fotos sind es aufeinanderfolgende Seiten desselben Rezepts. ' +
+  'Übertrage das Rezept so genau wie möglich und erfinde nichts. ' +
+  'Mengen und Einheiten exakt übernehmen (z. B. 250 g, 1 TL, ½ Pck.). ' +
+  'Wörter, die du nicht sicher lesen kannst, mit [?] markieren. ' +
+  'title: Name des Rezepts. portions: Menge oder Portionen, nur wenn angegeben, sonst leer. ' +
+  'time: Backzeit, nur wenn angegeben, sonst leer. temp: Backtemperatur, nur wenn angegeben, sonst leer. ' +
+  'ingredients: eine Zutat pro Eintrag inklusive Menge. ' +
+  'steps: ein Arbeitsschritt pro Eintrag, ohne Nummerierung. ' +
+  'notes: zusätzliche Tipps oder Anmerkungen aus dem Rezept, sonst leer. ' +
+  'transcription: der gesamte gelesene Text unverändert in der Reihenfolge des Blattes.';
+
+const GEMINI_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    title: { type: 'STRING' },
+    portions: { type: 'STRING' },
+    time: { type: 'STRING' },
+    temp: { type: 'STRING' },
+    ingredients: { type: 'ARRAY', items: { type: 'STRING' } },
+    steps: { type: 'ARRAY', items: { type: 'STRING' } },
+    notes: { type: 'STRING' },
+    transcription: { type: 'STRING' },
+  },
+  required: ['title', 'ingredients', 'steps'],
+};
+
+// Foto verkleinern und als JPEG (Base64) für die KI aufbereiten (in Farbe, ohne Filter)
+async function imageToBase64(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const max = 1800;
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function recognizeWithGemini(files) {
+  const key = (localStorage.getItem('geminiKey') || '').trim();
+  if (!key) throw new Error('Es ist noch kein Gemini-Schlüssel hinterlegt. Bitte unter „Einstellungen“ eintragen.');
+  if (!navigator.onLine) throw new Error('Keine Internetverbindung. Für die KI-Erkennung wird Internet benötigt.');
+  const model = (localStorage.getItem('geminiModel') || GEMINI_DEFAULT_MODEL).trim();
+
+  const parts = [];
+  for (const f of files.slice(0, 6)) parts.push({ inline_data: { mime_type: 'image/jpeg', data: await imageToBase64(f) } });
+  parts.push({ text: GEMINI_PROMPT });
+
+  const body = {
+    contents: [{ parts }],
+    generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: GEMINI_SCHEMA },
+  };
+
+  let res;
+  try {
+    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    throw new Error('Keine Verbindung zu Google. Bitte Internet prüfen und erneut versuchen.');
+  }
+
+  let json = null;
+  try { json = await res.json(); } catch (e) { /* ignorieren */ }
+  if (!res.ok) {
+    const msg = (json && json.error && json.error.message) || '';
+    if (res.status === 400 && /api key/i.test(msg)) throw new Error('Der Gemini-Schlüssel ist ungültig. Bitte in den Einstellungen prüfen.');
+    if (res.status === 403) throw new Error('Zugriff verweigert. Prüfe den Schlüssel und ob dein Land die Gemini-API nutzen darf. ' + msg);
+    if (res.status === 404) throw new Error(`Das Modell „${model}“ gibt es nicht (mehr). Trage in den Einstellungen ein aktuelles Gemini-Flash-Modell ein.`);
+    if (res.status === 429) throw new Error('Das kostenlose Limit ist gerade erreicht. Bitte in einigen Minuten erneut versuchen.');
+    throw new Error(`Fehler von Google (${res.status}). ${msg}`);
+  }
+
+  const cand = json && json.candidates && json.candidates[0];
+  if (!cand) {
+    const why = json && json.promptFeedback && json.promptFeedback.blockReason;
+    throw new Error(why ? `Google hat die Anfrage blockiert (${why}).` : 'Google hat keine Antwort geliefert.');
+  }
+  const text = (cand.content && cand.content.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+  let data;
+  try {
+    data = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+  } catch (e) {
+    throw new Error('Die Antwort von Google konnte nicht gelesen werden. Bitte erneut versuchen.');
+  }
+  const list = (v) => (Array.isArray(v) ? v : String(v || '').split(/\r?\n/)).map((s) => String(s).trim()).filter(Boolean);
+  const str = (v) => String(v || '').trim();
+  return {
+    title: str(data.title),
+    portions: str(data.portions),
+    time: str(data.time),
+    temp: str(data.temp),
+    ingredients: list(data.ingredients).join('\n'),
+    steps: list(data.steps).join('\n'),
+    notes: str(data.notes),
+    raw: str(data.transcription),
+  };
+}
+
 /* ================= Ansicht: Abfotografieren ================= */
 function viewScan() {
   setBar('Rezept scannen', '#/');
+  const hasKey = !!(localStorage.getItem('geminiKey') || '').trim();
   view.innerHTML = `
-    <h3 style="margin-top:0">Handgeschriebenes Rezept (empfohlen)</h3>
-    <p class="hint">Die Texterkennung deines iPhones (Live Text) arbeitet komplett offline und liest Handschrift viel besser als die Erkennung in der App.</p>
-    <ol class="hint" style="padding-left:20px;margin:0">
-      <li>Tippe unten in das Textfeld und halte den Finger darauf, bis ein Menü erscheint.</li>
-      <li>Wähle <b>„Text scannen“</b> (Kamera-Symbol). Alternativ: Foto in der Fotos-App öffnen, auf den Text tippen, <b>„Alle auswählen“ → „Kopieren“</b>, dann hier <b>„Einfügen“</b>.</li>
-      <li>Richte die Kamera auf das Rezept und tippe auf <b>„Einfügen“</b>.</li>
-      <li>Tippe auf <b>„Text übernehmen“</b>. Die App sortiert Zutaten und Zubereitung, du korrigierst danach.</li>
-    </ol>
-    <textarea id="paste" rows="8" placeholder="Hier erkannten Text einfügen …"></textarea>
-    <button class="btn" id="usePaste" disabled>Text übernehmen</button>
-
-    <h3>Gedrucktes Rezept: per Foto</h3>
-    <p class="hint">Fotografiere das Rezept ab oder wähle Fotos aus deiner Mediathek. Bei mehreren Seiten kannst du mehrere Fotos auswählen. Achte auf gutes Licht und halte das Handy gerade über das Blatt. Für Handschrift ist diese Erkennung nicht geeignet.</p>
+    <p class="hint">Fotografiere das Rezept ab oder wähle Fotos aus deiner Mediathek. Bei mehreren Seiten kannst du mehrere Fotos auswählen. Achte auf gutes Licht und halte das Handy gerade über das Blatt.</p>
     <label class="btn secondary" for="photo" style="margin-top:12px">📷 Foto aufnehmen / auswählen</label>
     <input id="photo" type="file" accept="image/*" multiple>
     <div id="previews"></div>
     <progress id="prog" max="1" value="0" hidden></progress>
     <div class="status" id="status"></div>
-    <button class="btn" id="go" disabled>Text erkennen</button>`;
+
+    <button class="btn" id="ai" disabled>✨ Mit KI erkennen (Handschrift, online)</button>
+    <p class="hint" id="aiHint">${hasKey
+      ? 'Das Foto wird zur Erkennung an Google (Gemini) gesendet. Internet nötig.'
+      : 'Dafür brauchst du einen kostenlosen Gemini-Schlüssel. <a href="#/settings" style="color:var(--accent)">Jetzt unter Einstellungen eintragen</a>'}</p>
+
+    <button class="btn secondary" id="go" disabled>Offline erkennen (nur Druckschrift)</button>
+
+    <h3>Text einfügen</h3>
+    <p class="hint">Oder füge schon erkannten Text ein, z. B. aus der Texterkennung des iPhones (im Textfeld lange drücken, „Text scannen“).</p>
+    <textarea id="paste" rows="6" placeholder="Hier Text einfügen …"></textarea>
+    <button class="btn secondary" id="usePaste" disabled>Text übernehmen</button>`;
 
   let files = [];
   const status = (t) => { $('#status').textContent = t; };
+  const setButtons = (on) => { $('#ai').disabled = !on; $('#go').disabled = !on; };
+
+  $('#photo').onchange = (e) => {
+    files = [...e.target.files];
+    $('#previews').innerHTML = files.map((f) => `<img class="preview" alt="Vorschau" src="${URL.createObjectURL(f)}">`).join('');
+    setButtons(files.length > 0);
+    status(files.length ? `${files.length} Foto(s) ausgewählt.` : '');
+  };
 
   $('#paste').addEventListener('input', (e) => { $('#usePaste').disabled = !e.target.value.trim(); });
   $('#usePaste').onclick = () => {
@@ -272,16 +392,21 @@ function viewScan() {
     location.hash = '#/edit/new';
   };
 
-  $('#photo').onchange = (e) => {
-    files = [...e.target.files];
-    $('#previews').innerHTML = files.map((f) => `<img class="preview" alt="Vorschau" src="${URL.createObjectURL(f)}">`).join('');
-    $('#go').disabled = files.length === 0;
-    status(files.length ? `${files.length} Foto(s) ausgewählt.` : '');
+  $('#ai').onclick = async () => {
+    setButtons(false);
+    status('Foto wird an die KI gesendet und gelesen … das dauert meist 5 bis 20 Sekunden.');
+    try {
+      state.draft = await recognizeWithGemini(files);
+      location.hash = '#/edit/new';
+    } catch (err) {
+      status('Fehler: ' + err.message);
+      setButtons(true);
+    }
   };
 
   $('#go').onclick = async () => {
-    const btn = $('#go'), prog = $('#prog');
-    btn.disabled = true;
+    const prog = $('#prog');
+    setButtons(false);
     prog.hidden = false; prog.value = 0;
     try {
       let text = '';
@@ -305,7 +430,7 @@ function viewScan() {
       location.hash = '#/edit/new';
     } catch (err) {
       status('Fehler: ' + err.message);
-      btn.disabled = false;
+      setButtons(true);
     } finally {
       prog.hidden = true;
     }
@@ -317,8 +442,18 @@ function viewSettings() {
   setBar('Einstellungen', '#/');
   const ready = localStorage.getItem('ocrReady') === '1';
   view.innerHTML = `
-    <h3>Offline-Texterkennung</h3>
-    <p class="hint" id="ocrInfo">${ready ? '✅ Bereit. Die Texterkennung funktioniert auch ohne Internet.' : 'Einmalig mit Internet laden (ca. 15–20 MB). Danach funktioniert die Texterkennung auch ohne Netz.'}</p>
+    <h3 style="margin-top:0">KI-Erkennung (Gemini, online)</h3>
+    <p class="hint">Liest auch Handschrift. Der Schlüssel ist kostenlos: Öffne <b>aistudio.google.com/apikey</b> in Safari, melde dich mit deinem Google-Konto an und erstelle einen API-Schlüssel. Kopiere ihn und füge ihn hier ein. Er wird nur auf diesem Gerät gespeichert.</p>
+    <label for="gkey">Gemini-Schlüssel</label>
+    <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem('geminiKey') || '')}" placeholder="AIza …">
+    <label for="gmodel">Modell (nur ändern, wenn Google es ersetzt hat)</label>
+    <input id="gmodel" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem('geminiModel') || GEMINI_DEFAULT_MODEL)}">
+    <button class="btn" id="gsave">Speichern &amp; Schlüssel testen</button>
+    <div class="status" id="gstatus"></div>
+    <p class="hint">Hinweis: Fotos werden zur Erkennung an Google gesendet. In der kostenlosen Stufe darf Google die Daten laut Nutzungsbedingungen zur Verbesserung seiner Produkte verwenden.</p>
+
+    <h3>Offline-Texterkennung (nur Druckschrift)</h3>
+    <p class="hint" id="ocrInfo">${ready ? '✅ Bereit. Funktioniert auch ohne Internet.' : 'Einmalig mit Internet laden (ca. 15–20 MB). Danach funktioniert sie auch ohne Netz.'}</p>
     <button class="btn secondary" id="prep">${ready ? 'Erneut prüfen' : 'Jetzt vorbereiten'}</button>
     <div class="status" id="status"></div>
 
@@ -328,6 +463,23 @@ function viewSettings() {
     <label class="btn secondary" for="imp">Sicherung einlesen</label>
     <input id="imp" type="file" accept="application/json,.json">`;
 
+  $('#gsave').onclick = async () => {
+    const st = (t, err) => { const el = $('#gstatus'); el.textContent = t; el.className = 'status' + (err ? ' err' : ''); };
+    const key = $('#gkey').value.trim();
+    const model = $('#gmodel').value.trim() || GEMINI_DEFAULT_MODEL;
+    try { localStorage.setItem('geminiKey', key); localStorage.setItem('geminiModel', model); } catch (e) { /* ignorieren */ }
+    if (!key) { st('Schlüssel gespeichert (leer).'); return; }
+    if (!navigator.onLine) { st('Gespeichert. Zum Testen wird Internet benötigt.'); return; }
+    st('Wird getestet …');
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}`, { headers: { 'x-goog-api-key': key } });
+      if (res.ok) st('✅ Gespeichert. Schlüssel und Modell funktionieren.');
+      else if (res.status === 404) st(`Gespeichert, aber das Modell „${model}“ wurde nicht gefunden. Bitte ein aktuelles Gemini-Flash-Modell eintragen.`, true);
+      else if (res.status === 400 || res.status === 403) st('Gespeichert, aber der Schlüssel wurde abgelehnt. Bitte prüfen.', true);
+      else st(`Gespeichert. Test ergab Status ${res.status}.`, true);
+    } catch (e) { st('Gespeichert, aber keine Verbindung zu Google.', true); }
+  };
+
   $('#prep').onclick = async () => {
     const st = (t) => { $('#status').textContent = t; };
     try {
@@ -335,7 +487,7 @@ function viewSettings() {
       onProgress = (m) => { if (m.status) st(m.status + (m.progress ? ` ${Math.round(m.progress * 100)} %` : '')); };
       await getWorker();
       localStorage.setItem('ocrReady', '1');
-      $('#ocrInfo').textContent = '✅ Bereit. Die Texterkennung funktioniert auch ohne Internet.';
+      $('#ocrInfo').textContent = '✅ Bereit. Funktioniert auch ohne Internet.';
       st('Fertig.');
     } catch (e) { st('Fehler: ' + e.message); }
   };
