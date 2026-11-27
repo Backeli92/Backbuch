@@ -243,7 +243,19 @@ function parseRecipe(text) {
 function viewScan() {
   setBar('Rezept scannen', '#/');
   view.innerHTML = `
-    <p class="hint">Fotografiere das Rezept ab oder wähle Fotos aus deiner Mediathek. Bei mehreren Seiten kannst du mehrere Fotos auswählen. Achte auf gutes Licht und halte das Handy gerade über das Blatt.</p>
+    <h3 style="margin-top:0">Handgeschriebenes Rezept (empfohlen)</h3>
+    <p class="hint">Die Texterkennung deines iPhones (Live Text) arbeitet komplett offline und liest Handschrift viel besser als die Erkennung in der App.</p>
+    <ol class="hint" style="padding-left:20px;margin:0">
+      <li>Tippe unten in das Textfeld und halte den Finger darauf, bis ein Menü erscheint.</li>
+      <li>Wähle <b>„Text scannen“</b> (Kamera-Symbol). Alternativ: Foto in der Fotos-App öffnen, auf den Text tippen, <b>„Alle auswählen“ → „Kopieren“</b>, dann hier <b>„Einfügen“</b>.</li>
+      <li>Richte die Kamera auf das Rezept und tippe auf <b>„Einfügen“</b>.</li>
+      <li>Tippe auf <b>„Text übernehmen“</b>. Die App sortiert Zutaten und Zubereitung, du korrigierst danach.</li>
+    </ol>
+    <textarea id="paste" rows="8" placeholder="Hier erkannten Text einfügen …"></textarea>
+    <button class="btn" id="usePaste" disabled>Text übernehmen</button>
+
+    <h3>Gedrucktes Rezept: per Foto</h3>
+    <p class="hint">Fotografiere das Rezept ab oder wähle Fotos aus deiner Mediathek. Bei mehreren Seiten kannst du mehrere Fotos auswählen. Achte auf gutes Licht und halte das Handy gerade über das Blatt. Für Handschrift ist diese Erkennung nicht geeignet.</p>
     <label class="btn secondary" for="photo" style="margin-top:12px">📷 Foto aufnehmen / auswählen</label>
     <input id="photo" type="file" accept="image/*" multiple>
     <div id="previews"></div>
@@ -253,6 +265,12 @@ function viewScan() {
 
   let files = [];
   const status = (t) => { $('#status').textContent = t; };
+
+  $('#paste').addEventListener('input', (e) => { $('#usePaste').disabled = !e.target.value.trim(); });
+  $('#usePaste').onclick = () => {
+    state.draft = parseRecipe($('#paste').value);
+    location.hash = '#/edit/new';
+  };
 
   $('#photo').onchange = (e) => {
     files = [...e.target.files];
