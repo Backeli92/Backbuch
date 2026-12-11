@@ -7,7 +7,149 @@ const newId = () => (crypto.randomUUID ? crypto.randomUUID() : 'r' + Date.now() 
 const lines = (s) => String(s || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
 const view = $('#view');
-const state = { q: '', draft: null };
+const state = { q: '', kind: '', draft: null };
+
+/* ================= Auswahllisten ================= */
+const KINDS = ['Kuchen', 'Torte', 'Plätzchen', 'Brot', 'Sonstiges'];
+const MODES = ['Ober-/Unterhitze', 'Umluft', 'Unterhitze', 'Oberhitze', 'Grill'];
+const FORMS = {
+  round: { label: 'Rund (Spring-/Tortenform)', short: 'Rund', a: 'Durchmesser (cm)', b: null },
+  rect: { label: 'Eckig (Kasten-/Blech-/Auflaufform)', short: 'Eckig', a: 'Länge (cm)', b: 'Breite (cm)' },
+  ring: { label: 'Ring (Gugelhupf/Kranzform)', short: 'Ring', a: 'Außen-Ø (cm)', b: 'Innen-Ø (cm)' },
+  count: { label: 'Muffins / Stücke (Anzahl)', short: 'Stück', a: 'Anzahl', b: null },
+};
+const MAX_PAGES = 12;
+
+/* BEGIN PURE: reine Rechenfunktionen (ohne Oberfläche) */
+const parseNum = (s) => { const n = parseFloat(String(s ?? '').replace(',', '.')); return isFinite(n) && n > 0 ? n : 0; };
+const fmtDec = (n) => String(Math.round(n * 100) / 100).replace('.', ',');
+
+// Grundfläche der Form (bzw. Anzahl bei Muffins), 0 wenn Angaben fehlen
+function formArea(type, a, b) {
+  a = +a || 0; b = +b || 0;
+  if (type === 'round') return (Math.PI / 4) * a * a;
+  if (type === 'rect') return a * b;
+  if (type === 'ring') return b < a ? (Math.PI / 4) * (a * a - b * b) : 0;
+  if (type === 'count') return a;
+  return 0;
+}
+
+function formText(type, a, b) {
+  if (!type || !FORMS[type]) return '';
+  a = +a || 0; b = +b || 0;
+  if (type === 'round') return a ? `Rund Ø ${fmtDec(a)} cm` : 'Rund';
+  if (type === 'rect') return a && b ? `Eckig ${fmtDec(a)} × ${fmtDec(b)} cm` : a ? `Eckig ${fmtDec(a)} cm` : 'Eckig';
+  if (type === 'ring') return a ? `Ring Ø ${fmtDec(a)} cm${b ? ` (innen ${fmtDec(b)} cm)` : ''}` : 'Ring';
+  return a ? `${fmtDec(a)} Stück` : 'Stück';
+}
+
+const FR = { '½': 0.5, '¼': 0.25, '¾': 0.75, '⅓': 1 / 3, '⅔': 2 / 3, '⅛': 0.125 };
+
+// Liest eine Zahl am Anfang eines Textes: 250, 1,5, ½, 1½, 1/2, 1 1/2
+function readNumber(s) {
+  let m;
+  if ((m = s.match(/^(\d+)\s*([½¼¾⅓⅔⅛])/))) return { v: +m[1] + FR[m[2]], len: m[0].length };
+  if ((m = s.match(/^([½¼¾⅓⅔⅛])/))) return { v: FR[m[1]], len: m[0].length };
+  if ((m = s.match(/^(\d+)\s+(\d+)\/(\d+)/))) return { v: +m[1] + m[2] / m[3], len: m[0].length };
+  if ((m = s.match(/^(\d+)\/(\d+)/))) return { v: m[1] / m[2], len: m[0].length };
+  if ((m = s.match(/^(\d+(?:[.,]\d+)?)/))) return { v: parseFloat(m[1].replace(',', '.')), len: m[0].length };
+  return null;
+}
+
+// Einheit erkennen und Rundungsart bestimmen
+function unitClass(rest) {
+  const t = rest.trimStart();
+  if (/^(?:kg|l|liter)(?!\p{L})/iu.test(t)) return 'dec2';
+  if (/^(?:g|ml)(?!\p{L})/iu.test(t)) return 'metric';
+  if (/^(?:cl|dl)(?!\p{L})/iu.test(t)) return 'dec1';
+  if (/^(?:TL|EL|Msp\.?|Messerspitzen?|Teelöffel|Esslöffel)(?!\p{L})/iu.test(t)) return 'quarter';
+  if (/^(?:Prisen?)(?!\p{L})/iu.test(t)) return 'whole';
+  return 'half'; // Stück, Päckchen, Eier usw.
+}
+
+function roundQty(v, cls) {
+  if (cls === 'metric') {
+    const r = v < 10 ? Math.round(v * 2) / 2 : v < 100 ? Math.round(v) : Math.round(v / 5) * 5;
+    return r || 0.5;
+  }
+  if (cls === 'dec2') return Math.round(v * 100) / 100 || 0.01;
+  if (cls === 'dec1') return Math.round(v * 10) / 10 || 0.1;
+  if (cls === 'quarter') return Math.max(0.25, Math.round(v * 4) / 4);
+  if (cls === 'whole') return Math.max(1, Math.round(v));
+  return Math.max(0.5, Math.round(v * 2) / 2);
+}
+
+function fmtQty(v, cls) {
+  if (cls === 'metric' || cls === 'dec2' || cls === 'dec1') return fmtDec(v);
+  const whole = Math.floor(v + 1e-9);
+  const f = v - whole;
+  const sym = [[0, ''], [0.25, '¼'], [0.5, '½'], [0.75, '¾']].find(([x]) => Math.abs(f - x) < 0.01);
+  if (!sym) return fmtDec(v);
+  if (whole === 0) return sym[1] || '0';
+  return `${whole}${sym[1]}`;
+}
+
+// Eine Zutatenzeile mit Faktor umrechnen. Zeilen ohne Zahl am Anfang bleiben unverändert.
+function scaleLine(line, factor) {
+  const lead = (line.match(/^\s*/) || [''])[0];
+  const s = line.slice(lead.length);
+  const n1 = readNumber(s);
+  if (!n1) return { text: line, scaled: false };
+  let pos = n1.len;
+  let n2 = null;
+  const rg = s.slice(pos).match(/^\s*[-–]\s*/);
+  if (rg) {
+    const t = readNumber(s.slice(pos + rg[0].length));
+    if (t) { n2 = t; pos += rg[0].length + t.len; }
+  }
+  const rest = s.slice(pos);
+  if (/^[°%]/.test(rest)) return { text: line, scaled: false };
+  const cls = unitClass(rest);
+  const v1 = roundQty(n1.v * factor, cls);
+  let out = fmtQty(v1, cls);
+  let frac = Math.abs(v1 - Math.round(v1)) > 0.01;
+  if (n2) {
+    const v2 = roundQty(n2.v * factor, cls);
+    out += '–' + fmtQty(v2, cls);
+    frac = frac || Math.abs(v2 - Math.round(v2)) > 0.01;
+  }
+  const restOut = cls === 'whole' && v1 > 1.001 ? rest.replace(/^(\s*)(Prise)(?!\p{L})/iu, '$1$2n') : rest;
+  let text = lead + out + restOut;
+  if (cls === 'half' && frac && /^\s*(?:Ei|Eier|Eigelb|Eiweiß)(?!\p{L})/iu.test(rest)) {
+    text += ' (Ei verquirlen, Menge abwiegen)';
+  }
+  return { text, scaled: true };
+}
+
+function normChoice(v, list) {
+  const s = String(v || '').trim().toLowerCase();
+  if (!s) return '';
+  return list.find((x) => x.toLowerCase() === s) || list.find((x) => s.includes(x.toLowerCase())) || '';
+}
+function normMode(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (!s) return '';
+  if (/ober.*unter/.test(s)) return 'Ober-/Unterhitze';
+  if (/umluft|heißluft|heissluft/.test(s)) return 'Umluft';
+  return normChoice(v, MODES);
+}
+function normFormType(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (/^(round|rund|spring|torten)/.test(s)) return 'round';
+  if (/^(rect|eck|kasten|blech|auflauf)/.test(s)) return 'rect';
+  if (/^(ring|gugel|kranz)/.test(s)) return 'ring';
+  if (/^(count|st[üu]ck|muffin|anzahl)/.test(s)) return 'count';
+  return '';
+}
+function guessKind(title) {
+  const t = String(title || '');
+  if (/torte/i.test(t)) return 'Torte';
+  if (/plätzchen|kekse?\b|cookies?|gebäck|makronen|kipferl|sterne\b|spritzgebäck/i.test(t)) return 'Plätzchen';
+  if (/brot|brötchen|zopf|baguette/i.test(t)) return 'Brot';
+  if (/kuchen|muffin|gugelhupf|cake|blechkuchen/i.test(t)) return 'Kuchen';
+  return '';
+}
+/* END PURE */
 
 /* ================= Speicher (IndexedDB, nur auf diesem Gerät) ================= */
 let dbPromise;
@@ -62,6 +204,69 @@ async function route() {
 }
 window.addEventListener('hashchange', route);
 
+/* ================= Wiederverwendbare Bausteine ================= */
+function selectHtml(name, options, value, placeholder) {
+  const opts = options.slice();
+  if (value && !opts.includes(value)) opts.push(value);
+  return `<select name="${name}"><option value="">${esc(placeholder || '–')}</option>${opts
+    .map((o) => `<option${o === value ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+}
+
+// Eingabe der Kuchenform: Typ + Maße. Beschriftungen passen sich dem Typ an.
+function formWidget(root, vals) {
+  vals = vals || {};
+  root.innerHTML = `
+    <select data-f="type">${['', 'round', 'rect', 'ring', 'count']
+      .map((k) => `<option value="${k}"${k === (vals.type || '') ? ' selected' : ''}>${k ? FORMS[k].label : '– keine Angabe –'}</option>`).join('')}</select>
+    <div class="row" data-dims style="margin-top:8px">
+      <div><label data-l="a" style="margin-top:0"></label><input data-f="a" inputmode="decimal" value="${esc(vals.a || '')}"></div>
+      <div data-bw><label data-l="b" style="margin-top:0"></label><input data-f="b" inputmode="decimal" value="${esc(vals.b || '')}"></div>
+    </div>`;
+  const q = (s) => root.querySelector(s);
+  const sync = () => {
+    const t = q('[data-f=type]').value;
+    const f = FORMS[t];
+    q('[data-dims]').hidden = !t;
+    if (f) {
+      q('[data-l=a]').textContent = f.a;
+      q('[data-bw]').hidden = !f.b;
+      if (f.b) q('[data-l=b]').textContent = f.b;
+    }
+  };
+  sync();
+  root.addEventListener('input', sync);
+  root.addEventListener('change', sync);
+  return {
+    get() {
+      const type = q('[data-f=type]').value;
+      const f = FORMS[type];
+      return { type, a: parseNum(q('[data-f=a]').value), b: f && f.b ? parseNum(q('[data-f=b]').value) : 0 };
+    },
+    onChange(fn) {
+      root.addEventListener('input', fn);
+      root.addEventListener('change', fn);
+    },
+  };
+}
+
+// Foto verkleinern (für das Foto vom fertigen Kuchen)
+async function resizePhoto(file, max = 1200, quality = 0.8) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', quality);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /* ================= Ansicht: Rezeptliste ================= */
 async function viewList() {
   setBar('Backbuch', null, { label: '＋ Neu', fn: () => { state.draft = null; location.hash = '#/edit/new'; } });
@@ -69,6 +274,7 @@ async function viewList() {
 
   view.innerHTML = `
     <input id="search" type="search" placeholder="Rezept suchen …" value="${esc(state.q)}">
+    <div class="chips" id="kinds"></div>
     <ul class="cards" id="cards"></ul>
     <div id="empty" class="empty" hidden>
       <p>Noch keine Rezepte.<br>Fotografiere dein erstes Rezept ab oder tippe es ein.</p>
@@ -76,17 +282,30 @@ async function viewList() {
     <a class="btn" href="#/scan">📷 Rezept abfotografieren</a>
     <a class="link" href="#/settings">Einstellungen &amp; Datensicherung</a>`;
 
+  const drawKinds = () => {
+    $('#kinds').innerHTML = ['', ...KINDS]
+      .map((k) => `<button type="button" class="chip${state.kind === k ? ' on' : ''}" data-k="${esc(k)}">${k || 'Alle'}</button>`).join('');
+  };
   const draw = () => {
     const q = state.q.trim().toLowerCase();
-    const hits = recipes.filter((r) => !q || (r.title + ' ' + r.ingredients).toLowerCase().includes(q));
+    const hits = recipes.filter((r) => (!state.kind || r.kind === state.kind) && (!q || (r.title + ' ' + r.ingredients).toLowerCase().includes(q)));
     $('#cards').innerHTML = hits.map((r) => {
-      const meta = [r.portions, r.time, r.temp].filter(Boolean).join(' · ');
-      return `<li><a href="#/r/${esc(r.id)}"><div class="t">${esc(r.title)}</div>${meta ? `<div class="m">${esc(meta)}</div>` : ''}</a></li>`;
+      const meta = [r.kind, r.portions, r.time, r.temp].filter(Boolean).join(' · ');
+      return `<li><a href="#/r/${esc(r.id)}">${r.photo ? `<img class="thumb" alt="" src="${r.photo}">` : ''}<div><div class="t">${esc(r.title)}</div>${meta ? `<div class="m">${esc(meta)}</div>` : ''}</div></a></li>`;
     }).join('');
     $('#empty').hidden = recipes.length > 0;
+    if (recipes.length && !hits.length) $('#cards').innerHTML = '<li class="hint" style="text-align:center">Keine passenden Rezepte.</li>';
   };
+  drawKinds();
   draw();
   $('#search').addEventListener('input', (e) => { state.q = e.target.value; draw(); });
+  $('#kinds').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-k]');
+    if (!b) return;
+    state.kind = b.dataset.k;
+    drawKinds();
+    draw();
+  });
 }
 
 /* ================= Ansicht: Rezept anzeigen ================= */
@@ -95,12 +314,42 @@ async function viewDetail(id) {
   if (!r) { location.hash = '#/'; return; }
   setBar('Rezept', '#/', { label: 'Bearbeiten', fn: () => { location.hash = '#/edit/' + id; } });
 
-  const chips = [r.portions && '🍰 ' + r.portions, r.time && '⏱ ' + r.time, r.temp && '🌡 ' + r.temp].filter(Boolean);
+  const ft = formText(r.formType, r.formA, r.formB);
+  const chips = [r.kind && '🏷 ' + r.kind, r.mode && '🔥 ' + r.mode, ft && '🥧 ' + ft, r.portions && '🍰 ' + r.portions, r.time && '⏱ ' + r.time, r.temp && '🌡 ' + r.temp].filter(Boolean);
   const strip = (l) => l.replace(/^(\d+[.)]|[-•*])\s*/, '');
+  const ing = lines(r.ingredients);
   view.innerHTML = `
+    ${r.photo ? `<img class="cake" src="${r.photo}" alt="Foto vom fertigen Rezept">` : ''}
     <h2>${esc(r.title)}</h2>
     ${chips.length ? `<div class="chips">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>` : ''}
-    ${lines(r.ingredients).length ? `<h3>Zutaten</h3><ul class="ing">${lines(r.ingredients).map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+    ${ing.length ? `<h3>Zutaten</h3><ul class="ing">${ing.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+    ${ing.length ? `
+    <details class="panel" id="scale">
+      <summary>⚖️ Mengen anpassen</summary>
+      <div class="panelbody">
+        <div class="seg" id="scaleMode">
+          <button type="button" class="segbtn on" data-m="area">Nach Grundfläche</button>
+          <button type="button" class="segbtn" data-m="factor">Nach Faktor</button>
+        </div>
+        <div id="areaBox">
+          <label>Das Rezept gilt für diese Form</label>
+          <div id="fromForm"></div>
+          <label>Ich backe in dieser Form</label>
+          <div id="toForm"></div>
+        </div>
+        <div id="factorBox" hidden>
+          <label>Schnellauswahl (Anteil der Rezeptmenge)</label>
+          <div class="chips" id="presets">${[['¼', 0.25], ['½', 0.5], ['¾', 0.75], ['1½', 1.5], ['2×', 2], ['3×', 3]]
+            .map(([l, v]) => `<button type="button" class="chip" data-v="${v}">${l}</button>`).join('')}</div>
+          <label for="factorIn">Oder eigener Faktor (z. B. 0,5 für die halbe Menge)</label>
+          <input id="factorIn" inputmode="decimal" value="0,5">
+        </div>
+        <div class="hint" id="scaleInfo" style="margin-top:12px"></div>
+        <ul class="ing" id="scaled"></ul>
+        <div class="hint" id="scaleNote"></div>
+        <button class="btn secondary" id="saveScaled" hidden>Als neues Rezept speichern</button>
+      </div>
+    </details>` : ''}
     ${lines(r.steps).length ? `<h3>Zubereitung</h3><ol class="steps">${lines(r.steps).map((l) => `<li>${esc(strip(l))}</li>`).join('')}</ol>` : ''}
     ${r.notes ? `<h3>Notizen</h3><div class="notes">${esc(r.notes)}</div>` : ''}
     <a class="btn secondary" href="#/edit/${esc(r.id)}">Bearbeiten</a>
@@ -109,6 +358,99 @@ async function viewDetail(id) {
   $('#del').onclick = async () => {
     if (confirm(`„${r.title}“ wirklich löschen?`)) { await deleteRecipe(r.id); location.hash = '#/'; }
   };
+  if (ing.length) setupScale(r);
+}
+
+// Mengen umrechnen: entweder über die Grundfläche der Form oder über einen vorgegebenen Faktor
+function setupScale(r) {
+  const same = { type: r.formType || '', a: r.formA || '', b: r.formB || '' };
+  const fromW = formWidget($('#fromForm'), same);
+  const toW = formWidget($('#toForm'), same);
+  let mode = 'area';
+  let result = null;
+
+  const markPresets = () => {
+    const cur = parseNum($('#factorIn').value);
+    document.querySelectorAll('#presets .chip').forEach((b) => b.classList.toggle('on', Math.abs(+b.dataset.v - cur) < 1e-9));
+  };
+
+  const update = () => {
+    const info = $('#scaleInfo'), list = $('#scaled'), note = $('#scaleNote'), save = $('#saveScaled');
+    list.innerHTML = ''; note.textContent = ''; save.hidden = true; result = null;
+    let f;
+    let meta = {};
+    if (mode === 'area') {
+      const ff = fromW.get();
+      const tf = toW.get();
+      const aF = formArea(ff.type, ff.a, ff.b);
+      const aT = formArea(tf.type, tf.a, tf.b);
+      if (!aF) { info.textContent = 'Bitte oben die Form samt Maßen angeben, für die das Rezept gedacht ist.'; return; }
+      if (!aT) { info.textContent = 'Bitte die neue Form samt Maßen angeben.'; return; }
+      if ((ff.type === 'count') !== (tf.type === 'count')) {
+        info.textContent = 'Zwischen Muffins/Stücken und Backformen kann ich nicht umrechnen. Bitte beide gleich wählen.';
+        return;
+      }
+      f = aT / aF;
+      const unit = ff.type === 'count' ? 'Stück' : 'cm²';
+      info.textContent = `Faktor ×${fmtDec(f)} (${Math.round(aF)} → ${Math.round(aT)} ${unit})`;
+      meta = { ff, tf };
+    } else {
+      markPresets();
+      f = parseNum($('#factorIn').value);
+      if (!f) { info.textContent = 'Bitte einen Faktor größer als 0 eingeben.'; return; }
+      info.textContent = `Faktor ×${fmtDec(f)}`;
+    }
+    const out = lines(r.ingredients).map((l) => scaleLine(l, f));
+    list.innerHTML = out.map((o) => `<li>${esc(o.text)}</li>`).join('');
+    if (Math.abs(f - 1) > 0.005) {
+      note.textContent = (mode === 'area'
+        ? 'Annahme: Der Teig soll gleich hoch werden. '
+        : 'Bei geänderter Menge ggf. Form, Backzeit und Temperatur anpassen. ')
+        + 'Mengen in der Zubereitung sind nicht umgerechnet. Backzeit und Temperatur bitte prüfen (Stäbchenprobe). Zutaten ohne Zahl am Anfang bleiben unverändert.';
+      save.hidden = false;
+      result = { f, mode, ...meta, ingredients: out.map((o) => o.text).join('\n') };
+    }
+  };
+
+  fromW.onChange(update);
+  toW.onChange(update);
+  $('#factorIn').addEventListener('input', update);
+  $('#presets').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-v]');
+    if (!b) return;
+    $('#factorIn').value = fmtDec(+b.dataset.v);
+    update();
+  });
+  $('#scaleMode').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-m]');
+    if (!b) return;
+    mode = b.dataset.m;
+    document.querySelectorAll('#scaleMode .segbtn').forEach((x) => x.classList.toggle('on', x === b));
+    $('#areaBox').hidden = mode !== 'area';
+    $('#factorBox').hidden = mode !== 'factor';
+    update();
+  });
+  update();
+
+  $('#saveScaled').onclick = async () => {
+    if (!result) return;
+    const now = Date.now();
+    const factorName = result.f === 0.5 ? 'halbe Menge' : result.f === 2 ? 'doppelte Menge' : `×${fmtDec(result.f)}`;
+    const rec = { ...r, id: newId(), ingredients: result.ingredients, created: now, updated: now };
+    if (result.mode === 'area') {
+      rec.title = `${r.title} (${formText(result.tf.type, result.tf.a, result.tf.b)})`;
+      rec.formType = result.tf.type;
+      rec.formA = result.tf.a || '';
+      rec.formB = result.tf.b || '';
+      const from = formText(result.ff.type, result.ff.a, result.ff.b);
+      rec.notes = [r.notes, `Umgerechnet${from ? ' von ' + from : ''}, Faktor ×${fmtDec(result.f)}.`].filter(Boolean).join('\n');
+    } else {
+      rec.title = `${r.title} (${factorName})`;
+      rec.notes = [r.notes, `Umgerechnet mit Faktor ×${fmtDec(result.f)} vom Originalrezept.`].filter(Boolean).join('\n');
+    }
+    await saveRecipe(rec);
+    location.hash = '#/r/' + rec.id;
+  };
 }
 
 /* ================= Ansicht: Rezept bearbeiten / neu ================= */
@@ -116,55 +458,99 @@ async function viewEdit(id) {
   const isNew = id === 'new';
   let r;
   if (isNew) {
-    r = state.draft || { title: '', portions: '', time: '', temp: '', ingredients: '', steps: '', notes: '' };
+    r = state.draft || {};
   } else {
     r = await getRecipe(id);
     if (!r) { location.hash = '#/'; return; }
   }
+  const v = (k) => (r[k] ?? '');
   setBar(isNew ? 'Neues Rezept' : 'Bearbeiten', isNew ? '#/' : '#/r/' + id);
 
   view.innerHTML = `
     <form id="f" autocomplete="off">
       <label for="title-in">Titel</label>
-      <input id="title-in" name="title" value="${esc(r.title)}" placeholder="z. B. Marmorkuchen" required>
+      <input id="title-in" name="title" value="${esc(v('title'))}" placeholder="z. B. Marmorkuchen" required>
+      <div class="row">
+        <div><label>Art</label>${selectHtml('kind', KINDS, v('kind'))}</div>
+        <div><label>Backmodus</label>${selectHtml('mode', MODES, v('mode'))}</div>
+      </div>
+      <label>Kuchenform</label>
+      <div id="formW"></div>
       <div class="row3">
-        <div><label>Portionen</label><input name="portions" value="${esc(r.portions)}" placeholder="12 Stück"></div>
-        <div><label>Backzeit</label><input name="time" value="${esc(r.time)}" placeholder="45 Min."></div>
-        <div><label>Temperatur</label><input name="temp" value="${esc(r.temp)}" placeholder="180 °C"></div>
+        <div><label>Portionen</label><input name="portions" value="${esc(v('portions'))}" placeholder="12 Stück"></div>
+        <div><label>Backzeit</label><input name="time" value="${esc(v('time'))}" placeholder="45 Min."></div>
+        <div><label>Temperatur</label><input name="temp" value="${esc(v('temp'))}" placeholder="180 °C"></div>
       </div>
       <label>Zutaten (eine pro Zeile)</label>
-      <textarea name="ingredients" rows="8">${esc(r.ingredients)}</textarea>
+      <textarea name="ingredients" rows="8">${esc(v('ingredients'))}</textarea>
       <label>Zubereitung (ein Schritt pro Zeile)</label>
-      <textarea name="steps" rows="10">${esc(r.steps)}</textarea>
+      <textarea name="steps" rows="10">${esc(v('steps'))}</textarea>
       <label>Notizen</label>
-      <textarea name="notes" rows="3">${esc(r.notes)}</textarea>
+      <textarea name="notes" rows="3">${esc(v('notes'))}</textarea>
+      <label>Foto vom fertigen Kuchen</label>
+      <div id="photoBox"></div>
+      <label class="btn secondary" for="cakePhoto" id="photoBtn" style="margin-top:8px"></label>
+      <input id="cakePhoto" type="file" accept="image/*">
       ${r.raw ? `<details><summary>Erkannter Originaltext (zum Vergleichen)</summary><pre>${esc(r.raw)}</pre></details>` : ''}
       <button class="btn" type="submit">Speichern</button>
     </form>`;
+
+  const formW = formWidget($('#formW'), { type: r.formType || '', a: r.formA || '', b: r.formB || '' });
+
+  let photo = r.photo || '';
+  const drawPhoto = () => {
+    $('#photoBox').innerHTML = photo
+      ? `<img class="cake" src="${photo}" alt="Foto"><button type="button" class="btn danger" id="rmPhoto" style="margin-top:8px">Foto entfernen</button>`
+      : '';
+    $('#photoBtn').textContent = photo ? '🎂 Anderes Foto wählen' : '🎂 Foto aufnehmen / auswählen';
+    const rm = $('#rmPhoto');
+    if (rm) rm.onclick = () => { photo = ''; drawPhoto(); };
+  };
+  drawPhoto();
+  $('#cakePhoto').onchange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try { photo = await resizePhoto(file); drawPhoto(); } catch (err) { alert('Das Foto konnte nicht gelesen werden.'); }
+  };
 
   $('#f').onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const now = Date.now();
+    const form = formW.get();
     const rec = {
+      ...(isNew ? {} : r),
       id: isNew ? newId() : r.id,
       title: (fd.get('title') || '').trim() || 'Ohne Titel',
+      kind: fd.get('kind') || '',
+      mode: fd.get('mode') || '',
+      formType: form.type,
+      formA: form.a || '',
+      formB: form.b || '',
       portions: fd.get('portions').trim(),
       time: fd.get('time').trim(),
       temp: fd.get('temp').trim(),
       ingredients: fd.get('ingredients').trim(),
       steps: fd.get('steps').trim(),
       notes: fd.get('notes').trim(),
+      photo,
       created: isNew ? now : r.created || now,
       updated: now,
     };
-    await saveRecipe(rec);
+    delete rec.raw;
+    try {
+      await saveRecipe(rec);
+    } catch (err) {
+      alert('Speichern fehlgeschlagen: ' + (err && err.message ? err.message : err));
+      return;
+    }
     state.draft = null;
     location.hash = '#/r/' + rec.id;
   };
 }
 
-/* ================= Texterkennung (offline, auf dem Gerät) ================= */
+/* ================= Texterkennung offline (nur Druckschrift) ================= */
 let worker = null;
 let onProgress = null;
 
@@ -208,11 +594,12 @@ async function prepareImage(file) {
 
 // Erkannten Text grob in Titel, Zutaten, Schritte usw. aufteilen (Vorschlag, wird danach von Hand korrigiert)
 function parseRecipe(text) {
-  const rec = { title: '', portions: '', time: '', temp: '', ingredients: '', steps: '', notes: '', raw: text.trim() };
+  const rec = { title: '', kind: '', mode: '', formType: '', formA: '', formB: '', portions: '', time: '', temp: '', ingredients: '', steps: '', notes: '', raw: text.trim() };
   const all = text.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter((l) => l.length > 1);
   if (!all.length) return rec;
 
   rec.title = all[0];
+  rec.kind = guessKind(rec.title);
   const rest = all.slice(1);
 
   const mTemp = text.match(/(\d{2,3})\s*°\s*C?/);
@@ -221,6 +608,16 @@ function parseRecipe(text) {
   if (mPort) rec.portions = mPort[1] ? `${mPort[1]} ${mPort[2]}` : `${mPort[3]} ${mPort[4]}`;
   const mTime = text.match(/backzeit:?\s*(?:ca\.?\s*)?(\d+(?:\s*[-–]\s*\d+)?)\s*min/i);
   if (mTime) rec.time = mTime[1] + ' Min.';
+
+  if (/ober[\s-]*(?:\/|und|u\.)?\s*unterhitze/i.test(text)) rec.mode = 'Ober-/Unterhitze';
+  else if (/umluft|heißluft/i.test(text)) rec.mode = 'Umluft';
+  else if (/unterhitze/i.test(text)) rec.mode = 'Unterhitze';
+
+  let mf;
+  if ((mf = text.match(/(\d{2})\s*[x×]\s*(\d{2})\s*cm/i))) { rec.formType = 'rect'; rec.formA = +mf[1]; rec.formB = +mf[2]; }
+  else if ((mf = text.match(/(?:springform|tortenform|form)[^\d\n]{0,15}(\d{2})\s*cm/i)) || (mf = text.match(/(\d{2})\s*cm\s*[-–]?\s*(?:springform|tortenform|form)/i)) || (mf = text.match(/[Øø]\s*(\d{2})\s*cm/))) {
+    rec.formType = 'round'; rec.formA = +mf[1];
+  }
 
   const stepHead = /^(zubereitung|anleitung|zubereitungsschritte|backanleitung|so wird'?s gemacht|und so geht'?s)\s*:?$/i;
   let si = rest.findIndex((l) => stepHead.test(l));
@@ -243,21 +640,31 @@ function parseRecipe(text) {
 const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
 const GEMINI_PROMPT =
   'Du liest ein deutsches Backrezept (handgeschrieben oder gedruckt) von einem oder mehreren Fotos. ' +
-  'Bei mehreren Fotos sind es aufeinanderfolgende Seiten desselben Rezepts. ' +
+  'Die Fotos sind die aufeinanderfolgenden Seiten desselben Rezepts, jeweils mit "Seite N" beschriftet. ' +
   'Übertrage das Rezept so genau wie möglich und erfinde nichts. ' +
   'Mengen und Einheiten exakt übernehmen (z. B. 250 g, 1 TL, ½ Pck.). ' +
   'Wörter, die du nicht sicher lesen kannst, mit [?] markieren. ' +
-  'title: Name des Rezepts. portions: Menge oder Portionen, nur wenn angegeben, sonst leer. ' +
+  'title: Name des Rezepts. ' +
+  'kind: genau eines von Kuchen, Torte, Plätzchen, Brot, Sonstiges, passend zum Rezept. ' +
+  'mode: Backofen-Betriebsart, genau eines von Ober-/Unterhitze, Umluft, Unterhitze, Oberhitze, Grill; nur wenn im Rezept angegeben, sonst leer. ' +
+  'formType: Kuchenform, nur wenn im Rezept angegeben, sonst leer: round (Spring-/Tortenform), rect (Kastenform, Backblech, Auflaufform), ring (Gugelhupf, Kranzform) oder count (Muffins oder Anzahl Stücke). ' +
+  'formA und formB: Maße in cm, sonst 0. round: Durchmesser in formA. rect: Länge in formA, Breite in formB. ring: Außendurchmesser in formA, Innendurchmesser in formB. count: Anzahl in formA. ' +
+  'portions: Menge oder Portionen, nur wenn angegeben, sonst leer. ' +
   'time: Backzeit, nur wenn angegeben, sonst leer. temp: Backtemperatur, nur wenn angegeben, sonst leer. ' +
   'ingredients: eine Zutat pro Eintrag inklusive Menge. ' +
   'steps: ein Arbeitsschritt pro Eintrag, ohne Nummerierung. ' +
   'notes: zusätzliche Tipps oder Anmerkungen aus dem Rezept, sonst leer. ' +
-  'transcription: der gesamte gelesene Text unverändert in der Reihenfolge des Blattes.';
+  'transcription: der gesamte gelesene Text unverändert in der Reihenfolge der Seiten.';
 
 const GEMINI_SCHEMA = {
   type: 'OBJECT',
   properties: {
     title: { type: 'STRING' },
+    kind: { type: 'STRING' },
+    mode: { type: 'STRING' },
+    formType: { type: 'STRING' },
+    formA: { type: 'NUMBER' },
+    formB: { type: 'NUMBER' },
     portions: { type: 'STRING' },
     time: { type: 'STRING' },
     temp: { type: 'STRING' },
@@ -288,30 +695,44 @@ async function imageToBase64(file) {
   }
 }
 
-async function recognizeWithGemini(files) {
+async function recognizeWithGemini(files, onStatus) {
+  const say = onStatus || (() => {});
   const key = (localStorage.getItem('geminiKey') || '').trim();
   if (!key) throw new Error('Es ist noch kein Gemini-Schlüssel hinterlegt. Bitte unter „Einstellungen“ eintragen.');
   if (!navigator.onLine) throw new Error('Keine Internetverbindung. Für die KI-Erkennung wird Internet benötigt.');
   const model = (localStorage.getItem('geminiModel') || GEMINI_DEFAULT_MODEL).trim();
 
   const parts = [];
-  for (const f of files.slice(0, 6)) parts.push({ inline_data: { mime_type: 'image/jpeg', data: await imageToBase64(f) } });
+  const list = files.slice(0, MAX_PAGES);
+  for (let i = 0; i < list.length; i++) {
+    say(`Seite ${i + 1} von ${list.length} wird vorbereitet …`);
+    parts.push({ text: `Seite ${i + 1}:` });
+    parts.push({ inline_data: { mime_type: 'image/jpeg', data: await imageToBase64(list[i]) } });
+  }
   parts.push({ text: GEMINI_PROMPT });
+  say(`${list.length} Seite(n) werden an die KI gesendet und gelesen … das kann bis zu einer Minute dauern.`);
 
   const body = {
     contents: [{ parts }],
     generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: GEMINI_SCHEMA },
   };
 
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 180000);
   let res;
   try {
     res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
   } catch (e) {
-    throw new Error('Keine Verbindung zu Google. Bitte Internet prüfen und erneut versuchen.');
+    throw new Error(e && e.name === 'AbortError'
+      ? 'Google hat zu lange gebraucht. Bitte mit weniger Seiten erneut versuchen.'
+      : 'Keine Verbindung zu Google. Bitte Internet prüfen und erneut versuchen.');
+  } finally {
+    clearTimeout(timer);
   }
 
   let json = null;
@@ -319,8 +740,10 @@ async function recognizeWithGemini(files) {
   if (!res.ok) {
     const msg = (json && json.error && json.error.message) || '';
     if (res.status === 400 && /api key/i.test(msg)) throw new Error('Der Gemini-Schlüssel ist ungültig. Bitte in den Einstellungen prüfen.');
+    if (res.status === 402) throw new Error('Google meldet aufgebrauchtes Prepaid-Guthaben. Erstelle einen Schlüssel in einem Projekt ohne Abrechnung. ' + msg);
     if (res.status === 403) throw new Error('Zugriff verweigert. Prüfe den Schlüssel und ob dein Land die Gemini-API nutzen darf. ' + msg);
     if (res.status === 404) throw new Error(`Das Modell „${model}“ gibt es nicht (mehr). Trage in den Einstellungen ein aktuelles Gemini-Flash-Modell ein.`);
+    if (res.status === 413) throw new Error('Die Fotos sind zusammen zu groß. Bitte mit weniger Seiten erneut versuchen.');
     if (res.status === 429) throw new Error('Das kostenlose Limit ist gerade erreicht. Bitte in einigen Minuten erneut versuchen.');
     throw new Error(`Fehler von Google (${res.status}). ${msg}`);
   }
@@ -335,37 +758,46 @@ async function recognizeWithGemini(files) {
   try {
     data = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
   } catch (e) {
-    throw new Error('Die Antwort von Google konnte nicht gelesen werden. Bitte erneut versuchen.');
+    throw new Error(cand.finishReason === 'MAX_TOKENS'
+      ? 'Die Antwort wurde zu lang. Bitte mit weniger Seiten auf einmal erneut versuchen.'
+      : 'Die Antwort von Google konnte nicht gelesen werden. Bitte erneut versuchen.');
   }
-  const list = (v) => (Array.isArray(v) ? v : String(v || '').split(/\r?\n/)).map((s) => String(s).trim()).filter(Boolean);
-  const str = (v) => String(v || '').trim();
+  const arr = (x) => (Array.isArray(x) ? x : String(x || '').split(/\r?\n/)).map((s) => String(s).trim()).filter(Boolean);
+  const str = (x) => String(x || '').trim();
+  const num = (x) => { const n = parseNum(x); return n || ''; };
+  const formType = normFormType(data.formType);
   return {
     title: str(data.title),
+    kind: normChoice(data.kind, KINDS) || guessKind(data.title),
+    mode: normMode(data.mode),
+    formType,
+    formA: formType ? num(data.formA) : '',
+    formB: formType === 'rect' || formType === 'ring' ? num(data.formB) : '',
     portions: str(data.portions),
     time: str(data.time),
     temp: str(data.temp),
-    ingredients: list(data.ingredients).join('\n'),
-    steps: list(data.steps).join('\n'),
+    ingredients: arr(data.ingredients).join('\n'),
+    steps: arr(data.steps).join('\n'),
     notes: str(data.notes),
     raw: str(data.transcription),
   };
 }
 
-/* ================= Ansicht: Abfotografieren ================= */
+/* ================= Ansicht: Abfotografieren (mehrere Seiten) ================= */
 function viewScan() {
   setBar('Rezept scannen', '#/');
   const hasKey = !!(localStorage.getItem('geminiKey') || '').trim();
   view.innerHTML = `
-    <p class="hint">Fotografiere das Rezept ab oder wähle Fotos aus deiner Mediathek. Bei mehreren Seiten kannst du mehrere Fotos auswählen. Achte auf gutes Licht und halte das Handy gerade über das Blatt.</p>
-    <label class="btn secondary" for="photo" style="margin-top:12px">📷 Foto aufnehmen / auswählen</label>
+    <p class="hint">Mehrseitiges Rezept? Füge es Seite für Seite hinzu: mit der Kamera (jeweils eine Seite) oder aus der Mediathek (auch mehrere Fotos auf einmal). Bis zu ${MAX_PAGES} Seiten. Achte auf gutes Licht und halte das Handy gerade über das Blatt.</p>
+    <label class="btn secondary" for="photo" id="addLbl" style="margin-top:12px"></label>
     <input id="photo" type="file" accept="image/*" multiple>
-    <div id="previews"></div>
+    <div id="pages"></div>
     <progress id="prog" max="1" value="0" hidden></progress>
     <div class="status" id="status"></div>
 
     <button class="btn" id="ai" disabled>✨ Mit KI erkennen (Handschrift, online)</button>
     <p class="hint" id="aiHint">${hasKey
-      ? 'Das Foto wird zur Erkennung an Google (Gemini) gesendet. Internet nötig.'
+      ? 'Alle Seiten werden zur Erkennung an Google (Gemini) gesendet. Internet nötig.'
       : 'Dafür brauchst du einen kostenlosen Gemini-Schlüssel. <a href="#/settings" style="color:var(--accent)">Jetzt unter Einstellungen eintragen</a>'}</p>
 
     <button class="btn secondary" id="go" disabled>Offline erkennen (nur Druckschrift)</button>
@@ -375,16 +807,48 @@ function viewScan() {
     <textarea id="paste" rows="6" placeholder="Hier Text einfügen …"></textarea>
     <button class="btn secondary" id="usePaste" disabled>Text übernehmen</button>`;
 
-  let files = [];
+  const pages = []; // { file, url }
   const status = (t) => { $('#status').textContent = t; };
   const setButtons = (on) => { $('#ai').disabled = !on; $('#go').disabled = !on; };
 
-  $('#photo').onchange = (e) => {
-    files = [...e.target.files];
-    $('#previews').innerHTML = files.map((f) => `<img class="preview" alt="Vorschau" src="${URL.createObjectURL(f)}">`).join('');
-    setButtons(files.length > 0);
-    status(files.length ? `${files.length} Foto(s) ausgewählt.` : '');
+  const render = () => {
+    $('#pages').innerHTML = pages.map((p, i) => `
+      <div class="page">
+        <div class="pagebar">
+          <b>Seite ${i + 1}</b>
+          <span>
+            <button type="button" class="mini" data-act="up" data-i="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Nach oben">↑</button>
+            <button type="button" class="mini" data-act="down" data-i="${i}" ${i === pages.length - 1 ? 'disabled' : ''} aria-label="Nach unten">↓</button>
+            <button type="button" class="mini" data-act="del" data-i="${i}" aria-label="Entfernen">✕</button>
+          </span>
+        </div>
+        <img class="preview" alt="Seite ${i + 1}" src="${p.url}">
+      </div>`).join('');
+    $('#addLbl').textContent = pages.length ? '＋ Weitere Seite hinzufügen' : '📷 Seite fotografieren / auswählen';
+    setButtons(pages.length > 0);
+    $('#ai').textContent = pages.length > 1 ? `✨ ${pages.length} Seiten mit KI erkennen (online)` : '✨ Mit KI erkennen (Handschrift, online)';
+    status(pages.length ? `${pages.length} Seite(n) bereit.` : '');
   };
+  render();
+
+  $('#photo').onchange = (e) => {
+    const chosen = [...e.target.files];
+    e.target.value = ''; // gleiche Datei darf erneut gewählt werden
+    const room = MAX_PAGES - pages.length;
+    chosen.slice(0, Math.max(0, room)).forEach((file) => pages.push({ file, url: URL.createObjectURL(file) }));
+    render();
+    if (chosen.length > room) status(`Es sind maximal ${MAX_PAGES} Seiten möglich. Überzählige Fotos wurden nicht hinzugefügt.`);
+  };
+
+  $('#pages').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-act]');
+    if (!b) return;
+    const i = +b.dataset.i;
+    if (b.dataset.act === 'del') { URL.revokeObjectURL(pages[i].url); pages.splice(i, 1); }
+    if (b.dataset.act === 'up' && i > 0) [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]];
+    if (b.dataset.act === 'down' && i < pages.length - 1) [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]];
+    render();
+  });
 
   $('#paste').addEventListener('input', (e) => { $('#usePaste').disabled = !e.target.value.trim(); });
   $('#usePaste').onclick = () => {
@@ -394,9 +858,8 @@ function viewScan() {
 
   $('#ai').onclick = async () => {
     setButtons(false);
-    status('Foto wird an die KI gesendet und gelesen … das dauert meist 5 bis 20 Sekunden.');
     try {
-      state.draft = await recognizeWithGemini(files);
+      state.draft = await recognizeWithGemini(pages.map((p) => p.file), status);
       location.hash = '#/edit/new';
     } catch (err) {
       status('Fehler: ' + err.message);
@@ -410,13 +873,13 @@ function viewScan() {
     prog.hidden = false; prog.value = 0;
     try {
       let text = '';
-      for (let i = 0; i < files.length; i++) {
-        status(`Foto ${i + 1} von ${files.length}: wird vorbereitet …`);
-        const canvas = await prepareImage(files[i]);
+      for (let i = 0; i < pages.length; i++) {
+        status(`Seite ${i + 1} von ${pages.length}: wird vorbereitet …`);
+        const canvas = await prepareImage(pages[i].file);
         onProgress = (m) => {
           if (m.status === 'recognizing text') {
             prog.value = m.progress;
-            status(`Foto ${i + 1} von ${files.length}: Text wird erkannt (${Math.round(m.progress * 100)} %)`);
+            status(`Seite ${i + 1} von ${pages.length}: Text wird erkannt (${Math.round(m.progress * 100)} %)`);
           } else if (m.status && m.status.includes('loading')) {
             status('Texterkennung wird geladen (nur beim ersten Mal, einige MB) …');
           }
@@ -443,7 +906,7 @@ function viewSettings() {
   const ready = localStorage.getItem('ocrReady') === '1';
   view.innerHTML = `
     <h3 style="margin-top:0">KI-Erkennung (Gemini, online)</h3>
-    <p class="hint">Liest auch Handschrift. Der Schlüssel ist kostenlos: Öffne <b>aistudio.google.com/apikey</b> in Safari, melde dich mit deinem Google-Konto an und erstelle einen API-Schlüssel. Kopiere ihn und füge ihn hier ein. Er wird nur auf diesem Gerät gespeichert.</p>
+    <p class="hint">Liest auch Handschrift. Der Schlüssel ist kostenlos: Öffne <b>aistudio.google.com/apikey</b> in Safari, melde dich mit deinem privaten Google-Konto an und erstelle einen API-Schlüssel in einem Projekt ohne Abrechnung. Kopiere ihn und füge ihn hier ein. Er wird nur auf diesem Gerät gespeichert.</p>
     <label for="gkey">Gemini-Schlüssel</label>
     <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem('geminiKey') || '')}" placeholder="AIza …">
     <label for="gmodel">Modell (nur ändern, wenn Google es ersetzt hat)</label>
@@ -458,7 +921,7 @@ function viewSettings() {
     <div class="status" id="status"></div>
 
     <h3>Datensicherung</h3>
-    <p class="hint">Die Rezepte liegen nur auf diesem Gerät. Mach regelmäßig eine Sicherung, falls das Handy ersetzt oder zurückgesetzt wird.</p>
+    <p class="hint">Die Rezepte (mit Fotos) liegen nur auf diesem Gerät. Mach regelmäßig eine Sicherung, falls das Handy ersetzt oder zurückgesetzt wird.</p>
     <button class="btn secondary" id="exp">Alle Rezepte sichern (Datei)</button>
     <label class="btn secondary" for="imp">Sicherung einlesen</label>
     <input id="imp" type="file" accept="application/json,.json">`;
@@ -493,7 +956,7 @@ function viewSettings() {
   };
 
   $('#exp').onclick = async () => {
-    const data = JSON.stringify({ app: 'backbuch', version: 1, recipes: await allRecipes() }, null, 2);
+    const data = JSON.stringify({ app: 'backbuch', version: 2, recipes: await allRecipes() }, null, 2);
     const file = new File([data], `backbuch-${new Date().toISOString().slice(0, 10)}.json`, { type: 'application/json' });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try { await navigator.share({ files: [file], title: 'Backbuch-Sicherung' }); return; } catch (e) { if (e.name === 'AbortError') return; }

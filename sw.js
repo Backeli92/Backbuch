@@ -1,5 +1,5 @@
 // Service Worker: macht die App offline nutzbar
-const APP_CACHE = 'backbuch-app-v3';
+const APP_CACHE = 'backbuch-app-v5';
 const LIB_CACHE = 'backbuch-lib'; // Texterkennung (bleibt über App-Updates hinweg erhalten)
 const APP_FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
