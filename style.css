@@ -116,3 +116,6 @@ details.panel > summary { cursor: pointer; padding: 14px 0; font-weight: 600; }
 .seg { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .segbtn { flex: 1; font: inherit; font-size: 15px; padding: 10px 6px; border: 0; background: var(--bg); color: var(--accent); cursor: pointer; }
 .segbtn.on { background: var(--accent); color: #fff; font-weight: 600; }
+
+.ing li.grp { font-weight: 700; color: var(--accent); border-bottom: 2px solid var(--line); padding-top: 18px; padding-bottom: 4px; }
+.ing li.grp:first-child { padding-top: 4px; }

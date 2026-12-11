@@ -91,6 +91,7 @@ function fmtQty(v, cls) {
 
 // Eine Zutatenzeile mit Faktor umrechnen. Zeilen ohne Zahl am Anfang bleiben unverändert.
 function scaleLine(line, factor) {
+  if (isHeading(line)) return { text: line, scaled: false };
   const lead = (line.match(/^\s*/) || [''])[0];
   const s = line.slice(lead.length);
   const n1 = readNumber(s);
@@ -149,6 +150,12 @@ function guessKind(title) {
   if (/kuchen|muffin|gugelhupf|cake|blechkuchen/i.test(t)) return 'Kuchen';
   return '';
 }
+// Überschrift einer Zutatengruppe, z. B. "Für den Teig:" (Zeile endet mit Doppelpunkt, beginnt nicht mit einer Menge)
+const isHeading = (l) => {
+  const t = String(l || '').trim();
+  return t.length > 0 && t.length <= 60 && (/^#+\s*\S/.test(t) || (/:$/.test(t) && !/^[\d½¼¾⅓⅔⅛]/.test(t)));
+};
+const headingText = (l) => String(l).trim().replace(/^#+\s*/, '').replace(/:$/, '').trim();
 /* END PURE */
 
 /* ================= Speicher (IndexedDB, nur auf diesem Gerät) ================= */
@@ -211,6 +218,9 @@ function selectHtml(name, options, value, placeholder) {
   return `<select name="${name}"><option value="">${esc(placeholder || '–')}</option>${opts
     .map((o) => `<option${o === value ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
 }
+
+// Zutatenliste als HTML: Überschriften (z. B. "Für den Teig:") trennen die Gruppen
+const ingItems = (arr) => arr.map((l) => (isHeading(l) ? `<li class="grp">${esc(headingText(l))}</li>` : `<li>${esc(l)}</li>`)).join('');
 
 // Eingabe der Kuchenform: Typ + Maße. Beschriftungen passen sich dem Typ an.
 function formWidget(root, vals) {
@@ -322,7 +332,7 @@ async function viewDetail(id) {
     ${r.photo ? `<img class="cake" src="${r.photo}" alt="Foto vom fertigen Rezept">` : ''}
     <h2>${esc(r.title)}</h2>
     ${chips.length ? `<div class="chips">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>` : ''}
-    ${ing.length ? `<h3>Zutaten</h3><ul class="ing">${ing.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+    ${ing.length ? `<h3>Zutaten</h3><ul class="ing">${ingItems(ing)}</ul>` : ''}
     ${ing.length ? `
     <details class="panel" id="scale">
       <summary>⚖️ Mengen anpassen</summary>
@@ -401,7 +411,7 @@ function setupScale(r) {
       info.textContent = `Faktor ×${fmtDec(f)}`;
     }
     const out = lines(r.ingredients).map((l) => scaleLine(l, f));
-    list.innerHTML = out.map((o) => `<li>${esc(o.text)}</li>`).join('');
+    list.innerHTML = ingItems(out.map((o) => o.text));
     if (Math.abs(f - 1) > 0.005) {
       note.textContent = (mode === 'area'
         ? 'Annahme: Der Teig soll gleich hoch werden. '
@@ -481,7 +491,7 @@ async function viewEdit(id) {
         <div><label>Backzeit</label><input name="time" value="${esc(v('time'))}" placeholder="45 Min."></div>
         <div><label>Temperatur</label><input name="temp" value="${esc(v('temp'))}" placeholder="180 °C"></div>
       </div>
-      <label>Zutaten (eine pro Zeile)</label>
+      <label>Zutaten (eine pro Zeile; Gruppen mit Überschrift wie „Für den Teig:“)</label>
       <textarea name="ingredients" rows="8">${esc(v('ingredients'))}</textarea>
       <label>Zubereitung (ein Schritt pro Zeile)</label>
       <textarea name="steps" rows="10">${esc(v('steps'))}</textarea>
@@ -652,6 +662,7 @@ const GEMINI_PROMPT =
   'portions: Menge oder Portionen, nur wenn angegeben, sonst leer. ' +
   'time: Backzeit, nur wenn angegeben, sonst leer. temp: Backtemperatur, nur wenn angegeben, sonst leer. ' +
   'ingredients: eine Zutat pro Eintrag inklusive Menge. ' +
+  'Gliedert das Rezept die Zutaten in Teile (z. B. Teig, Füllung, Belag, Guss), setze vor jede Gruppe einen eigenen Eintrag als Überschrift, der mit einem Doppelpunkt endet (z. B. "Für den Teig:"), und führe darunter die Zutaten dieser Gruppe auf. Kommt dieselbe Zutat in mehreren Gruppen vor, führe sie in jeder Gruppe mit der jeweiligen Menge getrennt auf. Erfinde keine Überschriften, wenn das Rezept keine Gruppen hat. ' +
   'steps: ein Arbeitsschritt pro Eintrag, ohne Nummerierung. ' +
   'notes: zusätzliche Tipps oder Anmerkungen aus dem Rezept, sonst leer. ' +
   'transcription: der gesamte gelesene Text unverändert in der Reihenfolge der Seiten.';
@@ -717,36 +728,87 @@ async function recognizeWithGemini(files, onStatus) {
     generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: GEMINI_SCHEMA },
   };
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 180000);
-  let res;
-  try {
-    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-  } catch (e) {
-    throw new Error(e && e.name === 'AbortError'
-      ? 'Google hat zu lange gebraucht. Bitte mit weniger Seiten erneut versuchen.'
-      : 'Keine Verbindung zu Google. Bitte Internet prüfen und erneut versuchen.');
-  } finally {
-    clearTimeout(timer);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+  const callModel = async (m) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 180000);
+    try {
+      const res = await fetch(`${BASE}/${encodeURIComponent(m)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      let json = null;
+      try { json = await res.json(); } catch (e) { /* ignorieren */ }
+      return { res, json, model: m };
+    } catch (e) {
+      return { netError: e && e.name === 'AbortError' ? 'timeout' : 'offline', model: m };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  // Andere Flash-Modelle, die dieser Schlüssel nutzen darf (neueste zuerst, "lite" zuletzt)
+  const fallbackModels = async (tried) => {
+    try {
+      const res = await fetch(`${BASE}?pageSize=200`, { headers: { 'x-goog-api-key': key } });
+      if (!res.ok) return [];
+      const j = await res.json();
+      return (j.models || [])
+        .filter((x) => (x.supportedGenerationMethods || []).includes('generateContent') && /flash/i.test(x.name)
+          && !/image|tts|audio|live|embed|native|computer|robot|aqa|imagen|veo/i.test(x.name))
+        .map((x) => String(x.name).replace(/^models\//, ''))
+        .filter((n) => !tried.includes(n))
+        .sort((a, b) => (/lite/i.test(a) - /lite/i.test(b)) || b.localeCompare(a, 'en', { numeric: true }))
+        .slice(0, 3);
+    } catch (e) { return []; }
+  };
+
+  // Bei Überlastung (5xx) erneut versuchen, dann auf andere Modelle ausweichen
+  const OVERLOAD = [500, 502, 503, 504];
+  const tried = [];
+  let queue = [model];
+  let listed = false;
+  let last = null;
+  let result = null;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const m = queue[qi];
+    tried.push(m);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        say(`Google ist gerade überlastet. Neuer Versuch ${attempt + 1} von 3 mit ${m} …`);
+        await sleep(attempt * 3000);
+      }
+      last = await callModel(m);
+      if (last.netError || !OVERLOAD.includes(last.res.status)) break;
+    }
+    if (last.netError) break;
+    if (last.res.ok) { result = last; break; }
+    if (![...OVERLOAD, 429, 404].includes(last.res.status)) break;
+    if (!listed) {
+      listed = true;
+      say(`Modell ${m} ist gerade nicht verfügbar. Suche ein anderes Modell …`);
+      queue = queue.concat(await fallbackModels(tried));
+    }
+    if (qi + 1 < queue.length) say(`Wechsle auf Modell ${queue[qi + 1]} …`);
   }
 
-  let json = null;
-  try { json = await res.json(); } catch (e) { /* ignorieren */ }
-  if (!res.ok) {
-    const msg = (json && json.error && json.error.message) || '';
-    if (res.status === 400 && /api key/i.test(msg)) throw new Error('Der Gemini-Schlüssel ist ungültig. Bitte in den Einstellungen prüfen.');
-    if (res.status === 402) throw new Error('Google meldet aufgebrauchtes Prepaid-Guthaben. Erstelle einen Schlüssel in einem Projekt ohne Abrechnung. ' + msg);
-    if (res.status === 403) throw new Error('Zugriff verweigert. Prüfe den Schlüssel und ob dein Land die Gemini-API nutzen darf. ' + msg);
-    if (res.status === 404) throw new Error(`Das Modell „${model}“ gibt es nicht (mehr). Trage in den Einstellungen ein aktuelles Gemini-Flash-Modell ein.`);
-    if (res.status === 413) throw new Error('Die Fotos sind zusammen zu groß. Bitte mit weniger Seiten erneut versuchen.');
-    if (res.status === 429) throw new Error('Das kostenlose Limit ist gerade erreicht. Bitte in einigen Minuten erneut versuchen.');
-    throw new Error(`Fehler von Google (${res.status}). ${msg}`);
+  if (!result) {
+    if (last.netError === 'timeout') throw new Error('Google hat zu lange gebraucht. Bitte mit weniger Seiten erneut versuchen.');
+    if (last.netError) throw new Error('Keine Verbindung zu Google. Bitte Internet prüfen und erneut versuchen.');
+    const st = last.res.status;
+    const msg = (last.json && last.json.error && last.json.error.message) || '';
+    if (st === 400 && /api key/i.test(msg)) throw new Error('Der Gemini-Schlüssel ist ungültig. Bitte in den Einstellungen prüfen.');
+    if (st === 402) throw new Error('Google meldet aufgebrauchtes Prepaid-Guthaben. Erstelle einen Schlüssel in einem Projekt ohne Abrechnung. ' + msg);
+    if (st === 403) throw new Error('Zugriff verweigert. Prüfe den Schlüssel und ob dein Land die Gemini-API nutzen darf. ' + msg);
+    if (st === 404) throw new Error(`Das Modell „${model}“ gibt es nicht (mehr) und es wurde kein Ersatz gefunden. Trage in den Einstellungen ein aktuelles Gemini-Flash-Modell ein.`);
+    if (st === 413) throw new Error('Die Fotos sind zusammen zu groß. Bitte mit weniger Seiten erneut versuchen.');
+    if (st === 429) throw new Error(`Das kostenlose Limit ist gerade erreicht (versucht: ${tried.join(', ')}). Bitte in einigen Minuten erneut versuchen.`);
+    if (OVERLOAD.includes(st)) throw new Error(`Google ist gerade überlastet (versucht: ${tried.join(', ')}). Bitte in ein paar Minuten erneut versuchen.`);
+    throw new Error(`Fehler von Google (${st}). ${msg}`);
   }
+  const json = result.json;
 
   const cand = json && json.candidates && json.candidates[0];
   if (!cand) {
@@ -909,7 +971,7 @@ function viewSettings() {
     <p class="hint">Liest auch Handschrift. Der Schlüssel ist kostenlos: Öffne <b>aistudio.google.com/apikey</b> in Safari, melde dich mit deinem privaten Google-Konto an und erstelle einen API-Schlüssel in einem Projekt ohne Abrechnung. Kopiere ihn und füge ihn hier ein. Er wird nur auf diesem Gerät gespeichert.</p>
     <label for="gkey">Gemini-Schlüssel</label>
     <input id="gkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem('geminiKey') || '')}" placeholder="AIza …">
-    <label for="gmodel">Modell (nur ändern, wenn Google es ersetzt hat)</label>
+    <label for="gmodel">Modell (bei Überlastung wechselt die App automatisch auf ein anderes)</label>
     <input id="gmodel" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem('geminiModel') || GEMINI_DEFAULT_MODEL)}">
     <button class="btn" id="gsave">Speichern &amp; Schlüssel testen</button>
     <div class="status" id="gstatus"></div>
