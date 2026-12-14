@@ -119,3 +119,6 @@ details.panel > summary { cursor: pointer; padding: 14px 0; font-weight: 600; }
 
 .ing li.grp { font-weight: 700; color: var(--accent); border-bottom: 2px solid var(--line); padding-top: 18px; padding-bottom: 4px; }
 .ing li.grp:first-child { padding-top: 4px; }
+.card { display: block; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+.card .btn { margin-top: 10px; }
+a.btn { text-decoration: none; }

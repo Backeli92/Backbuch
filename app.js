@@ -7,7 +7,7 @@ const newId = () => (crypto.randomUUID ? crypto.randomUUID() : 'r' + Date.now() 
 const lines = (s) => String(s || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
 const view = $('#view');
-const state = { q: '', kind: '', draft: null };
+const state = { q: '', kind: '', draft: null, sel: {}, matches: [], variantDraft: null };
 
 /* ================= Auswahllisten ================= */
 const KINDS = ['Kuchen', 'Torte', 'Plätzchen', 'Brot', 'Sonstiges'];
@@ -156,6 +156,65 @@ const isHeading = (l) => {
   return t.length > 0 && t.length <= 60 && (/^#+\s*\S/.test(t) || (/:$/.test(t) && !/^[\d½¼¾⅓⅔⅛]/.test(t)));
 };
 const headingText = (l) => String(l).trim().replace(/^#+\s*/, '').replace(/:$/, '').trim();
+
+/* --- Ähnliche Rezepte finden (Titel und Zutaten) --- */
+const SIM_STOP = new Set(['rund', 'runde', 'runder', 'runden', 'rundes', 'eckig', 'eckige', 'eckiger', 'eckigen', 'springform', 'kastenform',
+  'backblech', 'blech', 'auflaufform', 'form', 'cm', 'rezept', 'fuer', 'mit', 'und', 'in', 'vom', 'von', 'der', 'die', 'das', 'den', 'dem',
+  'ein', 'eine', 'nach', 'aus', 'im', 'auf', 'oma', 'omas']);
+const SIM_ADJ = new Set(['gross', 'grosse', 'grossen', 'klein', 'kleine', 'kleinen', 'gestrichen', 'gestrichene', 'gestrichener', 'gehaeuft',
+  'gehaeufte', 'gehaeufter', 'frisch', 'frische', 'frischer', 'weich', 'weiche', 'weicher', 'etwa', 'ca', 'zimmerwarm', 'zimmerwarme', 'fein',
+  'feine', 'lauwarm', 'lauwarme', 'kalt', 'kalte', 'warm', 'warme', 'saft', 'schale', 'abrieb', 'zum', 'zur', 'fuer', 'etwas', 'einen', 'einer',
+  'evtl', 'oder', 'und', 'von', 'vom', 'ein', 'eine']);
+const simFold = (s) => String(s || '').toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
+const simStem = (t) => t.replace(/(en|er|e|n|s)$/, '');
+
+function titleTokens(title) {
+  return new Set(simFold(title).split(/[^a-z]+/).filter((t) => t.length >= 2 && !SIM_STOP.has(t)).map(simStem).filter((t) => t.length >= 2));
+}
+// Anteil gemeinsamer Wörter, bezogen auf den kürzeren Titel ("Hefeteig" passt zu "Hefeteig für Springform")
+function titleSim(a, b) {
+  const A = titleTokens(a), B = titleTokens(b);
+  if (!A.size || !B.size) return 0;
+  let common = 0;
+  A.forEach((t) => { if (B.has(t)) common++; });
+  return common / Math.min(A.size, B.size);
+}
+
+// Zutatennamen ohne Mengen und Einheiten
+function ingredientNames(text) {
+  const names = new Set();
+  String(text || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !isHeading(l)).forEach((l) => {
+    let s = l;
+    const n = readNumber(s);
+    if (n) s = s.slice(n.len).replace(/^\s*[-–]\s*\d+(?:[.,]\d+)?/, '');
+    s = s.trimStart().replace(/^(?:kg|g|mg|ml|l|liter|cl|dl|tl|el|msp|messerspitzen?|prisen?|pck|pkg|päckchen|packung|becher|tassen?|dosen?|würfel|stk|stück|bund|zehen?|scheiben?|blatt|blätter)\.?(?!\p{L})/iu, '');
+    const tok = simFold(s).split(/[^a-z]+/).find((t) => t.length >= 2 && !SIM_ADJ.has(t));
+    if (tok) names.add(simStem(tok));
+  });
+  return names;
+}
+function ingredientSim(textA, textB) {
+  const A = ingredientNames(textA), B = ingredientNames(textB);
+  if (!A.size || !B.size) return { sim: 0, common: 0 };
+  let common = 0;
+  A.forEach((t) => { if (B.has(t)) common++; });
+  return { sim: common / (A.size + B.size - common), common };
+}
+
+// Passende vorhandene Rezepte für ein frisch gescanntes Rezept (beste zuerst, höchstens 3)
+function findMatches(draft, recipes) {
+  const out = [];
+  recipes.forEach((r) => {
+    const ts = titleSim(draft.title, r.title);
+    const allIng = [r.ingredients, ...(r.variants || []).map((v) => v.ingredients)].join('\n');
+    const is = ingredientSim(draft.ingredients, allIng);
+    const strong = ts >= 0.99;
+    const mid = ts >= 0.5 && is.sim >= 0.5;
+    const ingOnly = is.sim >= 0.9 && is.common >= 5; // nahezu identische Zutatenliste trotz anderem Titel
+    if (strong || mid || ingOnly) out.push({ r, score: 0.6 * ts + 0.4 * is.sim });
+  });
+  return out.sort((a, b) => b.score - a.score).slice(0, 3);
+}
 /* END PURE */
 
 /* ================= Speicher (IndexedDB, nur auf diesem Gerät) ================= */
@@ -197,11 +256,13 @@ function setBar(title, back, action) {
 
 async function route() {
   const parts = location.hash.slice(1).split('/'); // "#/r/<id>" -> ["", "r", "<id>"]
-  const [, a, b] = parts;
+  const [, a, b, c] = parts;
   window.scrollTo(0, 0);
   try {
     if (a === 'r') await viewDetail(b);
     else if (a === 'edit') await viewEdit(b);
+    else if (a === 'var') await viewVariant(b, c);
+    else if (a === 'merge') viewMerge();
     else if (a === 'scan') viewScan();
     else if (a === 'settings') viewSettings();
     else await viewList();
@@ -298,9 +359,10 @@ async function viewList() {
   };
   const draw = () => {
     const q = state.q.trim().toLowerCase();
-    const hits = recipes.filter((r) => (!state.kind || r.kind === state.kind) && (!q || (r.title + ' ' + r.ingredients).toLowerCase().includes(q)));
+    const hits = recipes.filter((r) => (!state.kind || r.kind === state.kind) && (!q || (r.title + ' ' + r.ingredients + ' ' + (r.variants || []).map((v) => v.ingredients).join(' ')).toLowerCase().includes(q)));
     $('#cards').innerHTML = hits.map((r) => {
-      const meta = [r.kind, r.portions, r.time, r.temp].filter(Boolean).join(' · ');
+      const nForms = (r.variants || []).length + 1;
+      const meta = [r.kind, nForms > 1 && nForms + ' Formen', r.portions, r.time, r.temp].filter(Boolean).join(' · ');
       return `<li><a href="#/r/${esc(r.id)}">${r.photo ? `<img class="thumb" alt="" src="${r.photo}">` : ''}<div><div class="t">${esc(r.title)}</div>${meta ? `<div class="m">${esc(meta)}</div>` : ''}</div></a></li>`;
     }).join('');
     $('#empty').hidden = recipes.length > 0;
@@ -319,18 +381,30 @@ async function viewList() {
 }
 
 /* ================= Ansicht: Rezept anzeigen ================= */
+// Alle Backformen eines Rezepts: die erste ("main") steckt im Rezept selbst, weitere liegen in r.variants
+const getForms = (r) => [
+  { id: 'main', formType: r.formType || '', formA: r.formA || '', formB: r.formB || '', portions: r.portions || '', time: r.time || '', temp: r.temp || '', mode: r.mode || '', ingredients: r.ingredients || '' },
+  ...(r.variants || []),
+];
+const formLabel = (f, i) => formText(f.formType, f.formA, f.formB) || (i === 0 ? 'Standard' : 'Form ' + (i + 1));
+const goto = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
+
 async function viewDetail(id) {
   const r = await getRecipe(id);
   if (!r) { location.hash = '#/'; return; }
   setBar('Rezept', '#/', { label: 'Bearbeiten', fn: () => { location.hash = '#/edit/' + id; } });
 
-  const ft = formText(r.formType, r.formA, r.formB);
-  const chips = [r.kind && '🏷 ' + r.kind, r.mode && '🔥 ' + r.mode, ft && '🥧 ' + ft, r.portions && '🍰 ' + r.portions, r.time && '⏱ ' + r.time, r.temp && '🌡 ' + r.temp].filter(Boolean);
+  const forms = getForms(r);
+  const idx = Math.max(0, forms.findIndex((f) => f.id === state.sel[id]));
+  const cur = forms[idx];
+  const chips = [r.kind && '🏷 ' + r.kind, cur.mode && '🔥 ' + cur.mode, cur.portions && '🍰 ' + cur.portions, cur.time && '⏱ ' + cur.time, cur.temp && '🌡 ' + cur.temp].filter(Boolean);
   const strip = (l) => l.replace(/^(\d+[.)]|[-•*])\s*/, '');
-  const ing = lines(r.ingredients);
+  const ing = lines(cur.ingredients);
   view.innerHTML = `
     ${r.photo ? `<img class="cake" src="${r.photo}" alt="Foto vom fertigen Rezept">` : ''}
     <h2>${esc(r.title)}</h2>
+    <label style="margin-top:8px">Backform</label>
+    <div class="chips" id="formsRow">${forms.map((f, i) => `<button type="button" class="chip${i === idx ? ' on' : ''}" data-f="${esc(f.id)}">${esc(formLabel(f, i))}</button>`).join('')}<button type="button" class="chip" id="addForm">＋ Form</button></div>
     ${chips.length ? `<div class="chips">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>` : ''}
     ${ing.length ? `<h3>Zutaten</h3><ul class="ing">${ingItems(ing)}</ul>` : ''}
     ${ing.length ? `
@@ -342,7 +416,7 @@ async function viewDetail(id) {
           <button type="button" class="segbtn" data-m="factor">Nach Faktor</button>
         </div>
         <div id="areaBox">
-          <label>Das Rezept gilt für diese Form</label>
+          <label>Die angezeigten Mengen gelten für diese Form</label>
           <div id="fromForm"></div>
           <label>Ich backe in dieser Form</label>
           <div id="toForm"></div>
@@ -357,36 +431,47 @@ async function viewDetail(id) {
         <div class="hint" id="scaleInfo" style="margin-top:12px"></div>
         <ul class="ing" id="scaled"></ul>
         <div class="hint" id="scaleNote"></div>
-        <button class="btn secondary" id="saveScaled" hidden>Als neues Rezept speichern</button>
+        <button class="btn secondary" id="saveVar" hidden>Als weitere Form in diesem Rezept speichern</button>
+        <button class="btn secondary" id="saveNew" hidden>Als eigenes Rezept speichern</button>
       </div>
     </details>` : ''}
     ${lines(r.steps).length ? `<h3>Zubereitung</h3><ol class="steps">${lines(r.steps).map((l) => `<li>${esc(strip(l))}</li>`).join('')}</ol>` : ''}
     ${r.notes ? `<h3>Notizen</h3><div class="notes">${esc(r.notes)}</div>` : ''}
-    <a class="btn secondary" href="#/edit/${esc(r.id)}">Bearbeiten</a>
+    ${idx > 0 ? `<a class="btn secondary" href="#/var/${esc(id)}/${esc(cur.id)}">Diese Form bearbeiten</a>` : ''}
+    <a class="btn secondary" href="#/edit/${esc(id)}">Rezept bearbeiten</a>
     <button class="btn danger" id="del">Rezept löschen</button>`;
 
+  $('#formsRow').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.id === 'addForm') { state.variantDraft = null; location.hash = `#/var/${id}/new`; return; }
+    state.sel[id] = b.dataset.f;
+    viewDetail(id);
+  });
   $('#del').onclick = async () => {
-    if (confirm(`„${r.title}“ wirklich löschen?`)) { await deleteRecipe(r.id); location.hash = '#/'; }
+    const n = (r.variants || []).length;
+    const q = n ? `„${r.title}“ mit allen ${n + 1} Formen wirklich löschen?` : `„${r.title}“ wirklich löschen?`;
+    if (confirm(q)) { await deleteRecipe(r.id); location.hash = '#/'; }
   };
-  if (ing.length) setupScale(r);
+  if (ing.length) setupScale(r, cur, idx);
 }
 
 // Mengen umrechnen: entweder über die Grundfläche der Form oder über einen vorgegebenen Faktor
-function setupScale(r) {
-  const same = { type: r.formType || '', a: r.formA || '', b: r.formB || '' };
+function setupScale(r, cur, curIdx) {
+  const same = { type: cur.formType || '', a: cur.formA || '', b: cur.formB || '' };
   const fromW = formWidget($('#fromForm'), same);
   const toW = formWidget($('#toForm'), same);
   let mode = 'area';
   let result = null;
 
   const markPresets = () => {
-    const cur = parseNum($('#factorIn').value);
-    document.querySelectorAll('#presets .chip').forEach((b) => b.classList.toggle('on', Math.abs(+b.dataset.v - cur) < 1e-9));
+    const c = parseNum($('#factorIn').value);
+    document.querySelectorAll('#presets .chip').forEach((b) => b.classList.toggle('on', Math.abs(+b.dataset.v - c) < 1e-9));
   };
 
   const update = () => {
-    const info = $('#scaleInfo'), list = $('#scaled'), note = $('#scaleNote'), save = $('#saveScaled');
-    list.innerHTML = ''; note.textContent = ''; save.hidden = true; result = null;
+    const info = $('#scaleInfo'), list = $('#scaled'), note = $('#scaleNote');
+    list.innerHTML = ''; note.textContent = ''; $('#saveVar').hidden = true; $('#saveNew').hidden = true; result = null;
     let f;
     let meta = {};
     if (mode === 'area') {
@@ -394,7 +479,7 @@ function setupScale(r) {
       const tf = toW.get();
       const aF = formArea(ff.type, ff.a, ff.b);
       const aT = formArea(tf.type, tf.a, tf.b);
-      if (!aF) { info.textContent = 'Bitte oben die Form samt Maßen angeben, für die das Rezept gedacht ist.'; return; }
+      if (!aF) { info.textContent = 'Bitte oben die Form samt Maßen angeben, für die die Mengen gelten.'; return; }
       if (!aT) { info.textContent = 'Bitte die neue Form samt Maßen angeben.'; return; }
       if ((ff.type === 'count') !== (tf.type === 'count')) {
         info.textContent = 'Zwischen Muffins/Stücken und Backformen kann ich nicht umrechnen. Bitte beide gleich wählen.';
@@ -410,14 +495,15 @@ function setupScale(r) {
       if (!f) { info.textContent = 'Bitte einen Faktor größer als 0 eingeben.'; return; }
       info.textContent = `Faktor ×${fmtDec(f)}`;
     }
-    const out = lines(r.ingredients).map((l) => scaleLine(l, f));
+    const out = lines(cur.ingredients).map((l) => scaleLine(l, f));
     list.innerHTML = ingItems(out.map((o) => o.text));
     if (Math.abs(f - 1) > 0.005) {
       note.textContent = (mode === 'area'
         ? 'Annahme: Der Teig soll gleich hoch werden. '
         : 'Bei geänderter Menge ggf. Form, Backzeit und Temperatur anpassen. ')
         + 'Mengen in der Zubereitung sind nicht umgerechnet. Backzeit und Temperatur bitte prüfen (Stäbchenprobe). Zutaten ohne Zahl am Anfang bleiben unverändert.';
-      save.hidden = false;
+      $('#saveVar').hidden = mode !== 'area';
+      $('#saveNew').hidden = false;
       result = { f, mode, ...meta, ingredients: out.map((o) => o.text).join('\n') };
     }
   };
@@ -442,16 +528,42 @@ function setupScale(r) {
   });
   update();
 
-  $('#saveScaled').onclick = async () => {
+  // Umgerechnete Mengen als weitere Backform im selben Rezept ablegen
+  $('#saveVar').onclick = async () => {
+    if (!result || result.mode !== 'area') return;
+    const sig = (t, a, b) => `${t}|${+a || 0}|${+b || 0}`;
+    const target = sig(result.tf.type, result.tf.a, result.tf.b);
+    const forms = getForms(r);
+    const dup = forms.findIndex((f) => sig(f.formType, f.formA, f.formB) === target);
+    if (dup === 0) { alert('Für diese Form gelten bereits die Hauptmengen des Rezepts.'); return; }
+    if (dup > 0 && !confirm('Für diese Form gibt es schon eine Version. Ersetzen?')) return;
+    const v = {
+      id: dup > 0 ? forms[dup].id : newId(),
+      formType: result.tf.type, formA: result.tf.a || '', formB: result.tf.b || '',
+      portions: '', time: cur.time || '', temp: cur.temp || '', mode: cur.mode || '',
+      ingredients: result.ingredients,
+    };
+    r.variants = dup > 0 ? (r.variants || []).map((x) => (x.id === v.id ? v : x)) : [...(r.variants || []), v];
+    r.updated = Date.now();
+    await saveRecipe(r);
+    state.sel[r.id] = v.id;
+    viewDetail(r.id);
+  };
+
+  // Umgerechnete Mengen als eigenständiges neues Rezept speichern
+  $('#saveNew').onclick = async () => {
     if (!result) return;
     const now = Date.now();
     const factorName = result.f === 0.5 ? 'halbe Menge' : result.f === 2 ? 'doppelte Menge' : `×${fmtDec(result.f)}`;
-    const rec = { ...r, id: newId(), ingredients: result.ingredients, created: now, updated: now };
+    const rec = {
+      ...r, id: newId(), variants: [], ingredients: result.ingredients, created: now, updated: now,
+      formType: cur.formType || '', formA: cur.formA || '', formB: cur.formB || '',
+      mode: cur.mode || '', portions: cur.portions || '', time: cur.time || '', temp: cur.temp || '',
+    };
     if (result.mode === 'area') {
       rec.title = `${r.title} (${formText(result.tf.type, result.tf.a, result.tf.b)})`;
-      rec.formType = result.tf.type;
-      rec.formA = result.tf.a || '';
-      rec.formB = result.tf.b || '';
+      rec.formType = result.tf.type; rec.formA = result.tf.a || ''; rec.formB = result.tf.b || '';
+      rec.portions = '';
       const from = formText(result.ff.type, result.ff.a, result.ff.b);
       rec.notes = [r.notes, `Umgerechnet${from ? ' von ' + from : ''}, Faktor ×${fmtDec(result.f)}.`].filter(Boolean).join('\n');
     } else {
@@ -558,6 +670,116 @@ async function viewEdit(id) {
     state.draft = null;
     location.hash = '#/r/' + rec.id;
   };
+}
+
+/* ================= Ansicht: Backform zu einem Rezept hinzufügen / bearbeiten ================= */
+async function viewVariant(rid, vid) {
+  const r = await getRecipe(rid);
+  if (!r) { location.hash = '#/'; return; }
+  const isNew = vid === 'new';
+  let v;
+  if (isNew) {
+    const vd = state.variantDraft && state.variantDraft.rid === rid ? state.variantDraft.data : null;
+    v = vd ? { ...vd } : { mode: r.mode || '' };
+  } else {
+    v = (r.variants || []).find((x) => x.id === vid);
+    if (!v) { location.hash = '#/r/' + rid; return; }
+  }
+  const g = (k) => (v[k] ?? '');
+  setBar(isNew ? 'Weitere Backform' : 'Backform bearbeiten', '#/r/' + rid);
+
+  view.innerHTML = `
+    <p class="hint">Gehört zum Rezept <b>${esc(r.title)}</b>. Titel, Zubereitung, Notizen und Foto bleiben beim Rezept. Hier legst du die Form und die dazu passenden Mengen fest.</p>
+    <form id="f" autocomplete="off">
+      <label>Kuchenform</label>
+      <div id="formW"></div>
+      <div class="row">
+        <div><label>Backmodus</label>${selectHtml('mode', MODES, g('mode'))}</div>
+        <div><label>Portionen</label><input name="portions" value="${esc(g('portions'))}" placeholder="12 Stück"></div>
+      </div>
+      <div class="row">
+        <div><label>Backzeit</label><input name="time" value="${esc(g('time'))}" placeholder="45 Min."></div>
+        <div><label>Temperatur</label><input name="temp" value="${esc(g('temp'))}" placeholder="180 °C"></div>
+      </div>
+      <label>Zutaten (eine pro Zeile; Gruppen mit Überschrift wie „Für den Teig:“)</label>
+      <textarea name="ingredients" rows="10">${esc(g('ingredients'))}</textarea>
+      ${v.raw ? `<details><summary>Erkannter Originaltext (zum Vergleichen)</summary><pre>${esc(v.raw)}</pre></details>` : ''}
+      <button class="btn" type="submit">Speichern</button>
+      ${isNew ? '' : '<button type="button" class="btn danger" id="delVar">Diese Form löschen</button>'}
+    </form>`;
+
+  const formW = formWidget($('#formW'), { type: v.formType || '', a: v.formA || '', b: v.formB || '' });
+
+  $('#f').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const form = formW.get();
+    if (!form.type) { alert('Bitte eine Kuchenform wählen, damit du das Rezept später danach auswählen kannst.'); return; }
+    const rec = {
+      id: isNew ? newId() : v.id,
+      formType: form.type, formA: form.a || '', formB: form.b || '',
+      mode: fd.get('mode') || '',
+      portions: fd.get('portions').trim(), time: fd.get('time').trim(), temp: fd.get('temp').trim(),
+      ingredients: fd.get('ingredients').trim(),
+    };
+    const sig = (f) => `${f.formType}|${+f.formA || 0}|${+f.formB || 0}`;
+    const clash = getForms(r).some((f) => f.id !== (isNew ? null : v.id) && sig(f) === sig(rec));
+    if (clash && !confirm('Für diese Form gibt es schon eine Version. Trotzdem speichern?')) return;
+    r.variants = isNew ? [...(r.variants || []), rec] : (r.variants || []).map((x) => (x.id === v.id ? rec : x));
+    r.updated = Date.now();
+    try { await saveRecipe(r); } catch (err) { alert('Speichern fehlgeschlagen: ' + (err && err.message ? err.message : err)); return; }
+    state.sel[rid] = rec.id;
+    state.variantDraft = null;
+    state.draft = null;
+    location.hash = '#/r/' + rid;
+  };
+
+  const del = $('#delVar');
+  if (del) del.onclick = async () => {
+    if (!confirm('Diese Backform wirklich löschen?')) return;
+    r.variants = (r.variants || []).filter((x) => x.id !== v.id);
+    r.updated = Date.now();
+    await saveRecipe(r);
+    state.sel[rid] = 'main';
+    location.hash = '#/r/' + rid;
+  };
+}
+
+/* ================= Ansicht: Ähnliches Rezept gefunden ================= */
+function viewMerge() {
+  const d = state.draft;
+  if (!d || !state.matches.length) { location.hash = '#/'; return; }
+  setBar('Ähnliches Rezept', '#/scan');
+  const ft = formText(d.formType, d.formA, d.formB);
+  view.innerHTML = `
+    <p>Das gescannte Rezept <b>${esc(d.title || 'Ohne Titel')}</b>${ft ? ` (${esc(ft)})` : ''} ähnelt einem vorhandenen Rezept. Soll es dort als weitere Backform hinzugefügt werden? So bleibt die Liste übersichtlich, und die Form wählst du später im Rezept aus.</p>
+    <ul class="cards">${state.matches.map((m) => {
+      const forms = getForms(m).map(formLabel).join(' · ');
+      return `<li class="card"><div class="t">${esc(m.title)}</div><div class="m">Vorhandene Formen: ${esc(forms)}</div>
+        <button type="button" class="btn" data-add="${esc(m.id)}">Zu „${esc(m.title)}“ hinzufügen</button></li>`;
+    }).join('')}</ul>
+    <button type="button" class="btn secondary" id="asNew">Nein, als neues Rezept anlegen</button>
+    <p class="hint">Übernommen werden Form, Zutaten, Portionen, Backzeit, Temperatur und Backmodus. Titel, Zubereitung und Notizen des vorhandenen Rezepts bleiben unverändert. Du kannst alles vor dem Speichern prüfen.</p>`;
+
+  view.querySelectorAll('[data-add]').forEach((b) => {
+    b.onclick = () => {
+      state.variantDraft = { rid: b.dataset.add, data: {
+        formType: d.formType || '', formA: d.formA || '', formB: d.formB || '',
+        mode: d.mode || '', portions: d.portions || '', time: d.time || '', temp: d.temp || '',
+        ingredients: d.ingredients || '', raw: d.raw || '' } };
+      location.hash = `#/var/${b.dataset.add}/new`;
+    };
+  });
+  $('#asNew').onclick = () => { location.hash = '#/edit/new'; };
+}
+
+// Nach dem Scannen: erst prüfen, ob es das Rezept (in anderer Form) schon gibt
+async function finishScan(draft) {
+  state.draft = draft;
+  state.variantDraft = null;
+  const found = findMatches(draft, await allRecipes());
+  state.matches = found.map((x) => x.r);
+  location.hash = state.matches.length ? '#/merge' : '#/edit/new';
 }
 
 /* ================= Texterkennung offline (nur Druckschrift) ================= */
@@ -913,16 +1135,12 @@ function viewScan() {
   });
 
   $('#paste').addEventListener('input', (e) => { $('#usePaste').disabled = !e.target.value.trim(); });
-  $('#usePaste').onclick = () => {
-    state.draft = parseRecipe($('#paste').value);
-    location.hash = '#/edit/new';
-  };
+  $('#usePaste').onclick = () => finishScan(parseRecipe($('#paste').value));
 
   $('#ai').onclick = async () => {
     setButtons(false);
     try {
-      state.draft = await recognizeWithGemini(pages.map((p) => p.file), status);
-      location.hash = '#/edit/new';
+      await finishScan(await recognizeWithGemini(pages.map((p) => p.file), status));
     } catch (err) {
       status('Fehler: ' + err.message);
       setButtons(true);
@@ -951,8 +1169,7 @@ function viewScan() {
         text += data.text + '\n';
       }
       localStorage.setItem('ocrReady', '1');
-      state.draft = parseRecipe(text);
-      location.hash = '#/edit/new';
+      await finishScan(parseRecipe(text));
     } catch (err) {
       status('Fehler: ' + err.message);
       setButtons(true);
